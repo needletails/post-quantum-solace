@@ -227,14 +227,31 @@ public extension PQSSession {
         forceRefresh: Bool = false,
         sendOneTimeIdentities: Bool = false
     ) async throws -> [SessionIdentity] {
+        try await refreshIdentities(
+            secretName: secretName,
+            createIdentity: createIdentity,
+            forceRefresh: forceRefresh,
+            sendOneTimeIdentities: sendOneTimeIdentities,
+            lookup: .cached)
+    }
+
+    /// Internal variant that also chooses how the directory is consulted. Only
+    /// paths with evidence that the directory changed pass `.bypassCache`.
+    internal func refreshIdentities(
+        secretName: String,
+        createIdentity: Bool = true,
+        forceRefresh: Bool = false,
+        sendOneTimeIdentities: Bool = false,
+        lookup: ConfigurationLookup
+    ) async throws -> [SessionIdentity] {
         // Hide inactive snapshot identities from normal identity refresh flows.
         let existingIdentities = try await getSessionIdentities(with: secretName)
         logger.log(level: .info, message: "existingIdentities \(existingIdentities.count)")
         // Check if we have valid identities for this specific recipient
         let hasValidIdentities = await hasValidIdentitiesForRecipient(existingIdentities, secretName: secretName)
         
-        // Extract synchronization keys if available
-        let syncKeys = await extractSynchronizationKeys()
+        // The first refresh after an outbound notify lifts the handshake gate.
+        addingContactData = nil
         
         // Determine if refresh is needed
         let needsRefresh = forceRefresh || !hasValidIdentities
@@ -267,8 +284,7 @@ public extension PQSSession {
                     createIdentity: createIdentity,
                     forceRefresh: forceRefresh,
                     sendOneTimeIdentities: sendOneTimeIdentities,
-                    oneTime: syncKeys?.x25519Id,
-                    oneTime: syncKeys?.mlKEMId)
+                    lookup: lookup)
                 
                 knownDeletedAccountSecretNames.remove(secretName)
 
@@ -314,6 +330,8 @@ public extension PQSSession {
     internal func markAccountDeleted(secretName: String) {
         knownDeletedAccountSecretNames.insert(secretName)
         lastVerifiedDeviceIdsBySecretName.removeValue(forKey: secretName)
+        lastVerifiedDeviceIdsSourceBySecretName.removeValue(forKey: secretName)
+        lastVerifiedDeviceIdsRefreshedAtBySecretName.removeValue(forKey: secretName)
         logger.log(
             level: .info,
             message: "Marked account deleted (userNotFound); excluding from fan-out secretName=\(secretName)")
@@ -380,8 +398,14 @@ public extension PQSSession {
             return localActiveDeviceIds
         }
 
-        func fetchVerifiedIdsFromRemote() async throws -> Set<UUID> {
-            let configuration = try await transportDelegate.findConfiguration(for: secretName)
+        func fetchVerifiedIdsFromRemote(lookup: ConfigurationLookup = .cached) async throws -> Set<UUID> {
+            let configuration: UserConfiguration
+            switch lookup {
+            case .cached:
+                configuration = try await transportDelegate.findConfiguration(for: secretName)
+            case .bypassCache:
+                configuration = try await transportDelegate.findConfigurationBypassingCache(for: secretName)
+            }
             try validateUserConfigurationSignatures(configuration)
             let verifiedDevices = try verifiedDevicesWithUsableKeyMaterial(
                 in: configuration,
@@ -389,34 +413,49 @@ public extension PQSSession {
                 source: "remote")
             let ids = Set(verifiedDevices.map(\.deviceId))
             lastVerifiedDeviceIdsBySecretName[secretName] = ids
+            lastVerifiedDeviceIdsSourceBySecretName[secretName] =
+                lookup == .bypassCache ? .live : .cachedOrUnknown
+            lastVerifiedDeviceIdsRefreshedAtBySecretName[secretName] = now()
             return ids
         }
+
+        // The memo as it stood before this call touched it. The warm-lane decision
+        // below must not read a memo that `fetchVerifiedIdsFromRemote` has just
+        // written: a cold start that learned about a newly linked device would then
+        // count as warm and never lane it (bug report F1).
+        let memoBeforeFetch = lastVerifiedDeviceIdsBySecretName[secretName] ?? []
+        let memoIsStale = verifiedDeviceMemoIsStale(for: secretName)
 
         // Non-viable: never block compose on live config — local lanes are enough
         // to persist and park until `resumeJobQueue`.
         let offlineOutboundPersist = !isViable
         if offlineOutboundPersist,
-           lastVerifiedDeviceIdsBySecretName[secretName]?.isEmpty != false,
+           memoBeforeFetch.isEmpty,
            !localActiveDeviceIds.isEmpty {
             // The verified-id memo is intentionally in-memory, but active
             // SessionIdentity rows survive restart. Rehydrate the offline candidate
             // set from those established lanes so compose never needs HTTP offline.
+            // Stamped as already stale so the first online send asks the directory.
             lastVerifiedDeviceIdsBySecretName[secretName] = localActiveDeviceIds
+            lastVerifiedDeviceIdsSourceBySecretName[secretName] = .cachedOrUnknown
+            lastVerifiedDeviceIdsRefreshedAtBySecretName[secretName] = .distantPast
         }
 
         var verifiedIds: Set<UUID>
         var usedConfigurationLookupFallback = false
+        var fetchedThisCall = false
         if offlineOutboundPersist {
             verifiedIds = localLaneFallbackVerifiedIds()
             if verifiedIds.isEmpty {
                 throw PQSError.cannotFindUserConfiguration
             }
             usedConfigurationLookupFallback = true
-        } else if let cached = lastVerifiedDeviceIdsBySecretName[secretName], !cached.isEmpty {
-            verifiedIds = cached
+        } else if !memoBeforeFetch.isEmpty, !memoIsStale {
+            verifiedIds = memoBeforeFetch
         } else {
             do {
                 verifiedIds = try await fetchVerifiedIdsFromRemote()
+                fetchedThisCall = true
             } catch PQSError.userNotFound {
                 // Deleted accounts must not ride stale local SessionIdentity rows
                 // (channel roster ghosts like a removed `bob` still listed as members).
@@ -434,21 +473,22 @@ public extension PQSSession {
 
         let hasDevicesAbsentFromVerified = !localActiveDeviceIds.isSubset(of: verifiedIds)
         let missingVerifiedDevices = !verifiedIds.isSubset(of: localActiveDeviceIds)
-        // Warm baseline: local lanes + last verified snapshot already exist. Do not
-        // block compose on live findConfiguration — membership drift is reconciled
-        // on the next successful config fetch, not on every DM send (dogfood N1).
-        let hasWarmLocalLanes = !localActiveDeviceIds.isEmpty
-            && !(lastVerifiedDeviceIdsBySecretName[secretName] ?? []).isEmpty
+        // Warm baseline: local lanes + a verified snapshot that predates this call.
+        // Do not block compose on live findConfiguration for mere membership drift
+        // (dogfood N1) — except when a verified device has no lane at all: that
+        // device would otherwise receive nothing until it happened to send first.
+        let hasWarmLocalLanes = !localActiveDeviceIds.isEmpty && !memoBeforeFetch.isEmpty
         var forceRefresh = !offlineOutboundPersist
             && !usedConfigurationLookupFallback
-            && !hasWarmLocalLanes
-            && (existing.isEmpty
-                || hasDevicesAbsentFromVerified
-                || missingVerifiedDevices)
+            && (missingVerifiedDevices
+                || (!hasWarmLocalLanes && (existing.isEmpty || hasDevicesAbsentFromVerified)))
+        // A verified device without a lane is evidence the directory changed;
+        // answer it from the directory, not a host lookup cache.
+        let lookup: ConfigurationLookup = missingVerifiedDevices ? .bypassCache : .cached
 
-        if forceRefresh {
+        if forceRefresh, !fetchedThisCall {
             do {
-                verifiedIds = try await fetchVerifiedIdsFromRemote()
+                verifiedIds = try await fetchVerifiedIdsFromRemote(lookup: lookup)
             } catch {
                 // Keep local/cached membership; still encrypt to known lanes.
                 forceRefresh = false
@@ -467,7 +507,8 @@ public extension PQSSession {
             secretName: secretName,
             createIdentity: true,
             forceRefresh: forceRefresh,
-            sendOneTimeIdentities: false)
+            sendOneTimeIdentities: false,
+            lookup: lookup)
 
         var byDevice: [UUID: SessionIdentity] = [:]
         for deviceId in verifiedIds {
@@ -503,7 +544,7 @@ public extension PQSSession {
             }
         }
         if byDevice.isEmpty, !verifiedIds.isEmpty, isViable {
-            // A prove-failed demotion can leave no active row between the initial
+            // A zombie demotion can leave no active row between the initial
             // snapshot and the live re-read. The outbound send is the concrete
             // event that requires a lane, so perform one authoritative refresh
             // and selection pass instead of dropping the compose or polling.
@@ -530,6 +571,14 @@ public extension PQSSession {
             }
         }
         let result = Array(byDevice.values)
+        let unlanedVerifiedDevices = verifiedIds.subtracting(byDevice.keys)
+        if !unlanedVerifiedDevices.isEmpty {
+            // A silent skip here is exactly how a linked device went dark; make it visible.
+            logger.log(
+                level: .warning,
+                message: "Chat fan-out could not lane \(unlanedVerifiedDevices.count) verified device(s) for \(secretName); copies to them are missing")
+            auditSink.log(.send, "pqs.send.fanoutMissingVerifiedDevices peer=\(secretName) missing=\(unlanedVerifiedDevices.count) laned=\(result.count) forceRefresh=\(forceRefresh)")
+        }
         logger.log(
             level: .info,
             message: "Chat fan-out resolved \(result.count) device lane(s) for \(secretName) forceRefresh=\(forceRefresh)")
@@ -672,24 +721,6 @@ public extension PQSSession {
             }
         }
         return false
-    }
-
-    /// Extracts synchronization keys from adding contact data if available
-    /// - Returns: Optional tuple containing curve and mlKEM key IDs
-    private func extractSynchronizationKeys() async -> (x25519Id: String?, mlKEMId: String?)? {
-        guard let addingContactData else { return nil }
-
-        do {
-            let keys = try BinaryDecoder().decode(SynchronizationKeyIdentities.self, from: addingContactData)
-            await setAddingContact(nil)
-            return (x25519Id: keys.senderX25519Id, mlKEMId: keys.senderMLKEMId)
-        } catch {
-            logger.log(
-                level: .warning,
-                message: "extractSynchronizationKeys: ignoring undecodable addingContactData bytes=\(addingContactData.count) error=\(error)")
-            await setAddingContact(nil)
-            return nil
-        }
     }
 
     /// Whether an established inbound ratchet exists for traffic from the given peer
@@ -880,11 +911,11 @@ public extension PQSSession {
 
         guard var props = await identity.props(symmetricKey: symmetricKey) else { return false }
         if props.oneTimePublicKey == nil {
-            try await attachPublishedPeerOneTimeKeys(
-                to: &props,
+            (props.oneTimePublicKey, props.mlKEMPublicKey) = try await createOneTimeKeys(
                 secretName: secretName,
-                device: targetDevice,
-                configuration: configuration)
+                deviceId: targetDevice.deviceId,
+                configuration: configuration,
+                fetchOneTimeKeys: true)
             try await identity.update(props, symmetricKey: symmetricKey)
             try await cache?.updateSessionIdentity(identity)
         }
@@ -1226,45 +1257,6 @@ public extension PQSSession {
             message: "requestPeerToReplenishPublishedOneTimeKeys: refresh control queued for \(secretName)")
     }
 
-    /// Resolves peer OTK material from the published pool without consuming server keys.
-    internal func attachPublishedPeerOneTimeKeys(
-        to props: inout SessionIdentity.UnwrappedProps,
-        secretName: String,
-        device: UserDeviceConfiguration,
-        configuration: UserConfiguration
-    ) async throws {
-        guard let transportDelegate else {
-            throw PQSError.transportNotInitialized
-        }
-
-        let x25519Ids = try await transportDelegate.fetchOneTimeKeyIdentities(
-            for: secretName,
-            deviceId: device.deviceId.uuidString,
-            type: .x25519)
-        if let signedX25519 = try resolvePublishedX25519OneTimeKey(
-            x25519Ids: x25519Ids,
-            configuration: configuration,
-            device: device) {
-            props.oneTimePublicKey = signedX25519
-        } else {
-            props.oneTimePublicKey = nil
-        }
-
-        let mlKEMIds = try await transportDelegate.fetchOneTimeKeyIdentities(
-            for: secretName,
-            deviceId: device.deviceId.uuidString,
-            type: .mlKEM)
-        let deviceSigningPublicKey = try Curve25519.Signing.PublicKey(rawRepresentation: device.signingPublicKey)
-        if let signedMLKEM = try resolvePublishedMLKEMOneTimeKey(
-            mlKEMIds: mlKEMIds,
-            configuration: configuration,
-            deviceSigningPublicKey: deviceSigningPublicKey) {
-            props.mlKEMPublicKey = signedMLKEM
-        } else {
-            props.mlKEMPublicKey = device.finalMLKEMPublicKey
-        }
-    }
-
     private func resolvePublishedX25519OneTimeKey(
         x25519Ids: [UUID],
         configuration: UserConfiguration,
@@ -1276,21 +1268,6 @@ public extension PQSSession {
                 .first(where: { $0.id == x25519Id })?
                 .verified(using: deviceSigningPublicKey) {
                 return signedX25519
-            }
-        }
-        return nil
-    }
-
-    private func resolvePublishedMLKEMOneTimeKey(
-        mlKEMIds: [UUID],
-        configuration: UserConfiguration,
-        deviceSigningPublicKey: Curve25519.Signing.PublicKey
-    ) throws -> MLKEMPublicKey? {
-        for mlKEMId in mlKEMIds.reversed() {
-            if let signedMLKEM = try configuration.signedMLKEMOneTimePublicKeys
-                .first(where: { $0.id == mlKEMId })?
-                .verified(using: deviceSigningPublicKey) {
-                return signedMLKEM
             }
         }
         return nil
@@ -1482,12 +1459,30 @@ public extension PQSSession {
             return proven
         }
 
-        if provenProps.deviceName.hasPrefix(PQSSessionConstants.inactiveSessionDeviceNamePrefix) {
-            return try await promoteArchivedSessionIdentityToActive(proven)
-        }
-
         guard let cache else {
             throw PQSError.databaseNotInitialized
+        }
+
+        if provenProps.deviceName.hasPrefix(PQSSessionConstants.inactiveSessionDeviceNamePrefix) {
+            // An archive may win decrypt for a delayed frame, but it only becomes the
+            // outbound lane again when it still carries the peer device's current
+            // identity keys. An archive left behind by a key rotation stays
+            // decrypt-only; promoting it would route our sends to retired keys.
+            let currentActive = try await cache.fetchSessionIdentities().asyncFirst { identity in
+                guard identity.id != proven.id,
+                      let props = await identity.props(symmetricKey: symmetricKey) else { return false }
+                return props.secretName == provenProps.secretName
+                    && props.deviceId == provenProps.deviceId
+                    && !props.deviceName.hasPrefix(PQSSessionConstants.inactiveSessionDeviceNamePrefix)
+            }
+            if let currentActive,
+               let activeProps = await currentActive.props(symmetricKey: symmetricKey),
+               activeProps.signingPublicKey != provenProps.signingPublicKey
+                || activeProps.longTermPublicKey != provenProps.longTermPublicKey {
+                auditSink.log(.recovery, "pqs.recovery.archivePromotionRefused peer=\(provenProps.secretName) deviceId=\(provenProps.deviceId.uuidString) reason=identityKeysRetired")
+                return proven
+            }
+            return try await promoteArchivedSessionIdentityToActive(proven)
         }
         let allIdentities = try await cache.fetchSessionIdentities()
         var demotedSiblingCount = 0
@@ -1567,53 +1562,6 @@ public extension PQSSession {
             sender: props.secretName,
             deviceId: props.deviceId)
         return true
-    }
-
-    /// Demote a specific prove-failed active (initialized or state-less) so it cannot
-    /// win `bestSessionIdentity` / preferred selection. Used after inbound try-all
-    /// failure and sender orphan remint when MessageRecord named a dead lane.
-    @discardableResult
-    internal func demoteProveFailedActive(
-        sessionId: UUID,
-        secretName: String,
-        deviceId: UUID
-    ) async throws -> Bool {
-        guard let cache else {
-            throw PQSError.databaseNotInitialized
-        }
-        let symmetricKey = try await getDatabaseSymmetricKey()
-        let allIdentities = try await cache.fetchSessionIdentities()
-        guard let identity = allIdentities.first(where: { $0.id == sessionId }) else {
-            return false
-        }
-        guard let props = await identity.props(symmetricKey: symmetricKey),
-              props.secretName == secretName,
-              props.deviceId == deviceId,
-              !props.deviceName.hasPrefix(PQSSessionConstants.inactiveSessionDeviceNamePrefix)
-        else {
-            return false
-        }
-        // Do not demote an in-flight orphan-resend initiating or recovery session.
-        if isOrphanResendInitiatingSession(
-            secretName: secretName,
-            deviceId: deviceId,
-            sessionId: identity.id
-        ) || isOrphanResendRecoverySession(
-            secretName: secretName,
-            deviceId: deviceId,
-            sessionId: identity.id
-        ) {
-            return false
-        }
-        let demoted = try await demoteActiveSessionIdentityToInactive(identity)
-        if demoted {
-            invalidateSessionIdentityCache(secretName: secretName)
-            auditSink.log(.recovery, "pqs.recovery.proveFailedActiveDemoted peer=\(secretName) deviceId=\(deviceId.uuidString) sessionId=\(sessionId.uuidString)")
-            logger.log(
-                level: .warning,
-                message: "Demoted prove-failed active SessionIdentity \(sessionId) for \(secretName) (\(deviceId))")
-        }
-        return demoted
     }
 
     /// Recovery allows a state-less initiating active after orphan-resend insert. A *zombie*
@@ -1752,14 +1700,19 @@ public extension PQSSession {
     ///   prekey, with the final MLKEM key playing the signed-prekey role. Binding a
     ///   published, un-consumed OTK is forbidden: two initiators can race onto the same
     ///   key and the losing handshake fails with `ratchet.missingOneTimeKey` at the peer.
+    ///
+    /// - Parameters:
+    ///   - retiring: which prior active rows this mint archives.
+    ///   - provenDeadLaneId: the row whose replay was NACKed on its own envelope. It
+    ///     leaves with this mint even when the peer had answered it.
     @discardableResult
     internal func resetSessionIdentityForFreshSession(
         secretName: String,
         deviceId: UUID,
         sendOneTimeIdentities: Bool = true,
         reason: String = "unspecified",
-        demotePriorActives: Bool = true,
-        reuseStateLessRepairLane: Bool = true
+        retiring: PriorLaneRetirement = .all,
+        provenDeadLaneId: UUID? = nil
     ) async throws -> SessionIdentity {
         guard let cache else {
             throw PQSError.databaseNotInitialized
@@ -1802,26 +1755,18 @@ public extension PQSSession {
             try await synchronizeActiveUserConfiguration(configuration)
         }
 
-        let allIdentities = try await cache.fetchSessionIdentities()
-        var generatedSessionContextIds = Set<Int>()
-        var activeMatches: [(identity: SessionIdentity, props: SessionIdentity.UnwrappedProps)] = []
-
-        for identity in allIdentities {
-            guard let props = await identity.props(symmetricKey: symmetricKey) else { continue }
-            generatedSessionContextIds.insert(props.sessionContextId)
-            guard props.secretName == secretName,
-                  props.deviceId == deviceId,
-                  !props.deviceName.hasPrefix(PQSSessionConstants.inactiveSessionDeviceNamePrefix)
-            else { continue }
-            activeMatches.append((identity, props))
-        }
+        let lanes = try await deviceLanes(
+            secretName: secretName,
+            deviceId: deviceId,
+            cache: cache,
+            symmetricKey: symmetricKey)
+        let activeMatches = lanes.active
 
         // Repair-lane reuse: a prior repair may already have left a state-less row.
         // Reuse it instead of tearing the row down again under concurrent recovery.
         // Consume-lane callers (`sendOneTimeIdentities == true`) must fall through to
         // the atomic OTK consume below so bootstrap semantics stay exact.
-        if reuseStateLessRepairLane,
-           !sendOneTimeIdentities,
+        if !sendOneTimeIdentities,
            let reusable = activeMatches.last(where: { !$0.props.hasRatchetState }),
            activeMatches.allSatisfy({ !$0.props.hasRatchetState }) {
             let keysMatchDevice =
@@ -1846,15 +1791,107 @@ public extension PQSSession {
         let (x25519, mlKEM) = try await createOneTimeKeys(
             secretName: secretName,
             deviceId: device.deviceId,
-            x25519Id: nil,
-            mlKEMId: nil,
             configuration: configuration,
             fetchOneTimeKeys: sendOneTimeIdentities)
 
+        return try await insertFreshRow(
+            device: device,
+            oneTimePublicKey: x25519,
+            mlKEMPublicKey: mlKEM,
+            secretName: secretName,
+            lanes: lanes,
+            consumedOneTimeKey: sendOneTimeIdentities,
+            reason: reason,
+            retiring: retiring,
+            provenDeadLaneId: provenDeadLaneId,
+            cache: cache,
+            symmetricKey: symmetricKey)
+    }
+
+    /// Replaces the lane toward a device after a send threw `missingOneTimeKey`, using
+    /// only what the device holds. That lane encrypts with no lookup, so a repair that
+    /// needed the directory would turn a slow directory into a lost message.
+    ///
+    /// The row takes the lane's own identity keys and ML-KEM key, which were verified
+    /// when it was bound. Nothing new is trusted: a send on the lane would have used
+    /// them. If the peer has since moved on, its decrypt failure opens the usual recovery.
+    func replaceLaneFromLocalKeys(
+        secretName: String,
+        deviceId: UUID
+    ) async throws -> SessionIdentity {
+        guard let cache else {
+            throw PQSError.databaseNotInitialized
+        }
+        let symmetricKey = try await getDatabaseSymmetricKey()
+        let lanes = try await deviceLanes(
+            secretName: secretName,
+            deviceId: deviceId,
+            cache: cache,
+            symmetricKey: symmetricKey)
+        guard let lane = lanes.active.last?.props else {
+            throw PQSError.missingSessionIdentity
+        }
+        clearOrphanResendRecoveryState(secretName: secretName, deviceId: deviceId)
+        return try await insertFreshRow(
+            device: UserDeviceConfiguration(
+                deviceId: deviceId,
+                signingPublicKey: lane.signingPublicKey,
+                longTermPublicKey: lane.longTermPublicKey,
+                finalMLKEMPublicKey: lane.mlKEMPublicKey,
+                deviceName: lane.deviceName,
+                hmacData: Data(),
+                isMasterDevice: lane.isMasterDevice),
+            oneTimePublicKey: nil,
+            mlKEMPublicKey: lane.mlKEMPublicKey,
+            secretName: secretName,
+            lanes: lanes,
+            consumedOneTimeKey: false,
+            reason: "outboundMissingOneTimeKey",
+            retiring: .all,
+            provenDeadLaneId: nil,
+            cache: cache,
+            symmetricKey: symmetricKey)
+    }
+
+    /// The device's active rows, and every session context id in use.
+    private func deviceLanes(
+        secretName: String,
+        deviceId: UUID,
+        cache: SessionCache,
+        symmetricKey: SymmetricKey
+    ) async throws -> (active: [(identity: SessionIdentity, props: SessionIdentity.UnwrappedProps)], usedContextIds: Set<Int>) {
+        var usedContextIds = Set<Int>()
+        var active: [(identity: SessionIdentity, props: SessionIdentity.UnwrappedProps)] = []
+
+        for identity in try await cache.fetchSessionIdentities() {
+            guard let props = await identity.props(symmetricKey: symmetricKey) else { continue }
+            usedContextIds.insert(props.sessionContextId)
+            guard props.secretName == secretName,
+                  props.deviceId == deviceId,
+                  !props.deviceName.hasPrefix(PQSSessionConstants.inactiveSessionDeviceNamePrefix)
+            else { continue }
+            active.append((identity, props))
+        }
+        return (active, usedContextIds)
+    }
+
+    private func insertFreshRow(
+        device: UserDeviceConfiguration,
+        oneTimePublicKey: X25519PublicKey?,
+        mlKEMPublicKey: MLKEMPublicKey,
+        secretName: String,
+        lanes: (active: [(identity: SessionIdentity, props: SessionIdentity.UnwrappedProps)], usedContextIds: Set<Int>),
+        consumedOneTimeKey: Bool,
+        reason: String,
+        retiring: PriorLaneRetirement,
+        provenDeadLaneId: UUID?,
+        cache: SessionCache,
+        symmetricKey: SymmetricKey
+    ) async throws -> SessionIdentity {
         var sessionContextId: Int
         repeat {
             sessionContextId = Int.random(in: 1 ..< Int.max)
-        } while generatedSessionContextIds.contains(sessionContextId)
+        } while lanes.usedContextIds.contains(sessionContextId)
 
         // Insert the replacement BEFORE demoting the previous actives: the store
         // must never hold zero active rows for a live device lane, or a concurrent
@@ -1862,8 +1899,8 @@ public extension PQSSession {
         // to the host. A failed insert also leaves the old lane intact this way.
         let identity = try await createEncryptableSessionIdentityModel(
             with: device,
-            oneTimePublicKey: x25519,
-            mlKEMPublicKey: mlKEM,
+            oneTimePublicKey: oneTimePublicKey,
+            mlKEMPublicKey: mlKEMPublicKey,
             for: secretName,
             associatedWith: device.deviceId,
             new: sessionContextId)
@@ -1871,14 +1908,11 @@ public extension PQSSession {
         // Device record: previous current becomes inactive (demote in place).
         // Do not copy+delete — that minted a second inactive UUID and destroyed the
         // original row id outbound ledgers may still reference.
-        // Surgical control insert (`demotePriorActives == false`) keeps live
-        // recovery / honest actives — NACK escape must not demote-all.
         var demotedActiveCount = 0
-        if demotePriorActives {
-            for match in activeMatches {
-                if try await demoteActiveSessionIdentityToInactive(match.identity) {
-                    demotedActiveCount += 1
-                }
+        for match in lanes.active
+        where retiring.retires(match.props, currentDevice: device) || match.identity.id == provenDeadLaneId {
+            if try await demoteActiveSessionIdentityToInactive(match.identity) {
+                demotedActiveCount += 1
             }
         }
 
@@ -1894,14 +1928,14 @@ public extension PQSSession {
 
         logger.log(
             level: .info,
-            message: "Reset SessionIdentity for \(secretName) (\(device.deviceId)); demotedActive=\(demotedActiveCount) consumedOTK=\(sendOneTimeIdentities) demotePrior=\(demotePriorActives)")
+            message: "Reset SessionIdentity for \(secretName) (\(device.deviceId)); demotedActive=\(demotedActiveCount) consumedOTK=\(consumedOneTimeKey) demotePrior=\(retiring)")
         // Lane teardown in the same audit file as the decrypt failures: a proven
         // inbound lane failing right after one of these entries identifies the
         // caller that clobbered it.
-        if demotePriorActives {
-            auditSink.log(.recovery, "pqs.recovery.laneReset outcome=reset reason=\(reason) peer=\(secretName) deviceId=\(device.deviceId.uuidString) demotedActive=\(demotedActiveCount) consumedOTK=\(sendOneTimeIdentities)")
+        if retiring != .none {
+            auditSink.log(.recovery, "pqs.recovery.laneReset outcome=reset reason=\(reason) peer=\(secretName) deviceId=\(device.deviceId.uuidString) demotedActive=\(demotedActiveCount) consumedOTK=\(consumedOneTimeKey)")
         } else {
-            auditSink.log(.recovery, "pqs.recovery.laneReset outcome=surgicalControlInsert reason=\(reason) peer=\(secretName) deviceId=\(device.deviceId.uuidString) demotedActive=\(demotedActiveCount) consumedOTK=\(sendOneTimeIdentities)")
+            auditSink.log(.recovery, "pqs.recovery.laneReset outcome=surgicalControlInsert reason=\(reason) peer=\(secretName) deviceId=\(device.deviceId.uuidString) demotedActive=\(demotedActiveCount) consumedOTK=\(consumedOneTimeKey)")
         }
 
         return identity
@@ -1920,8 +1954,7 @@ public extension PQSSession {
         createIdentity: Bool = true,
         forceRefresh: Bool,
         sendOneTimeIdentities: Bool = false,
-        oneTime x25519Id: String?,
-        oneTime mlKEMId: String?
+        lookup: ConfigurationLookup = .cached
     ) async throws -> [SessionIdentity] {
         
         if !otkUploadCircuitOpen {
@@ -1947,11 +1980,30 @@ public extension PQSSession {
         
         if createIdentity, forceRefresh || sessionIdentities.isEmpty || !sessionIdentities.contains(secretName) {
 
-            // Get the user configuration for the recipient
-            var configuration = try await transportDelegate.findConfiguration(for: secretName)
+            // Get the user configuration for the recipient. A missing-row refresh
+            // has evidence the directory changed and must not be answered by a
+            // host lookup cache.
+            // A forced refresh is itself evidence that the current view is wrong
+            // (control event, rotation, missing row), so it always goes to the
+            // directory: a host lookup cache answering it is how bug report F2/F3
+            // turned a just-linked device into a "retired" one and pruned live lanes.
+            let lookup: ConfigurationLookup = forceRefresh ? .bypassCache : lookup
+            var configuration: UserConfiguration
+            switch lookup {
+            case .cached:
+                configuration = try await transportDelegate.findConfiguration(for: secretName)
+            case .bypassCache:
+                configuration = try await transportDelegate.findConfigurationBypassingCache(for: secretName)
+            }
             try validateUserConfigurationSignatures(configuration)
 
             if isSelfSecretName {
+                // TOFU pin on our own account key, on every self refresh. Forced
+                // refreshes also run the pinned adoption below, but a non-forced
+                // refresh used to mint sibling lanes straight from the fetched
+                // document: a directory serving a self-consistent configuration
+                // under its own key would get a lane and every personal fan-out copy.
+                try enforceSelfAccountSigningKeyPin(configuration)
                 // The local context is authoritative for own-account device *additions*:
                 // device linking signs the child locally before every remote read path
                 // observes it (transport lookup caches, read-after-publish races). Merge
@@ -1987,6 +2039,9 @@ public extension PQSSession {
                 secretName: secretName,
                 source: "remote")
             lastVerifiedDeviceIdsBySecretName[secretName] = Set(verifiedDevices.map(\.deviceId))
+            lastVerifiedDeviceIdsSourceBySecretName[secretName] =
+                lookup == .bypassCache ? .live : .cachedOrUnknown
+            lastVerifiedDeviceIdsRefreshedAtBySecretName[secretName] = now()
             var collected = [UserDeviceConfiguration]()
             var oneTimeNotifiedDeviceIds = Set<UUID>()
             // Create a set of existing device IDs from the existing identities for quick lookup
@@ -2014,8 +2069,6 @@ public extension PQSSession {
                     let (x25519, mlKEM) = try await createOneTimeKeys(
                         secretName: secretName,
                         deviceId: device.deviceId,
-                        x25519Id: x25519Id,
-                        mlKEMId: mlKEMId,
                         configuration: configuration,
                         fetchOneTimeKeys: sendOneTimeIdentities)
 
@@ -2098,20 +2151,10 @@ public extension PQSSession {
                         currentProps.setLongTermPublicKey(device.longTermPublicKey)
                         currentProps.setSigningPublicKey(device.signingPublicKey)
                         
-                        if forceRefresh, !currentProps.hasRatchetState {
-                            do {
-                                try await attachPublishedPeerOneTimeKeys(
-                                    to: &currentProps,
-                                    secretName: secretName,
-                                    device: device,
-                                    configuration: configuration)
-                            } catch {
-                                logger.log(level: .warning, message: "Failed to refresh one-time keys for \(secretName) (\(device.deviceId)): \(error)")
-                            }
-                        } else if forceRefresh {
-                            logger.log(
-                                level: .debug,
-                                message: "Skipping one-time key refresh for initialized SessionIdentity \(secretName) (\(device.deviceId))")
+                        // Final ML-KEM rotation never replaces a row, so a row with no
+                        // consumed key follows it here. A consumed key stays bound.
+                        if forceRefresh, !currentProps.hasRatchetState, currentProps.oneTimePublicKey == nil {
+                            currentProps.mlKEMPublicKey = device.finalMLKEMPublicKey
                         }
                         try await foundIdentity.update(currentProps, symmetricKey: symmetricKey)
                         try await cache?.updateSessionIdentity(foundIdentity)
@@ -2228,6 +2271,26 @@ public extension PQSSession {
         }
     }
 
+    /// Rejects a fetched own-account configuration whose signing key differs from
+    /// the pinned one. Legitimate rotations update the pin first (compromise
+    /// rotation, reprovisioning bundle, `acknowledgeAccountIdentityChange`), so a
+    /// mismatch here is a directory serving someone else's key. A matching fetch
+    /// clears a previously raised mismatch gate, as `adoptVerifiedUserConfiguration` does.
+    private func enforceSelfAccountSigningKeyPin(_ configuration: UserConfiguration) throws {
+        guard let pinnedKey = _sessionContext?.activeUserConfiguration.signingPublicKey,
+              !pinnedKey.isEmpty
+        else { return }
+        if pinnedKey != configuration.signingPublicKey {
+            logger.log(
+                level: .error,
+                message: "[refreshSessionIdentities] own-account signing key changed without an authenticated rotation; refusing to mint lanes. pinnedPrefix=\(pinnedKey.prefix(8).map { String(format: "%02x", $0) }.joined()) incomingPrefix=\(configuration.signingPublicKey.prefix(8).map { String(format: "%02x", $0) }.joined())")
+            auditSink.log(.recovery, "pqs.identity.selfSigningKeyMismatch deviceCount=\(configuration.signedDevices.count)")
+            setAccountIdentityRequiresAcknowledgement(true)
+            throw PQSError.signingKeyOutOfSync
+        }
+        setAccountIdentityRequiresAcknowledgement(false)
+    }
+
     private func enforcePeerAccountSigningKeyPin(
         for secretName: String,
         configuration: UserConfiguration,
@@ -2265,6 +2328,40 @@ public extension PQSSession {
             logger.log(
                 level: .debug,
                 message: "Verified pinned peer account signing key for \(secretName)")
+            // The Contact is the host-acknowledged truth; keep the context pin in step
+            // so a later Contact removal does not reopen TOFU for this peer.
+            try await recordPeerAccountSigningKeyPin(configuration.signingPublicKey, for: secretName)
+            return
+        }
+
+        // No Contact row (channel member, pre-friendship sender): the first lane we
+        // minted pinned the account key in the session context. A directory serving
+        // a different key is an identity change the user has to acknowledge
+        // (creating or updating the Contact re-pins through the branch above).
+        let contextPin = _sessionContext?.peerAccountSigningKeyPins?[secretName]
+        if let contextPin, !contextPin.isEmpty {
+            guard contextPin == configuration.signingPublicKey else {
+                logger.log(
+                    level: .error,
+                    message: "[refreshSessionIdentities] account signing key for non-contact peer \(secretName) changed without acknowledgement; refusing to refresh")
+                auditSink.log(.recovery, "pqs.identity.peerSigningKeyMismatch peer=\(secretName) pinSource=sessionContext")
+                throw PQSError.peerSigningKeyOutOfSync
+            }
+            return
+        }
+        try await recordPeerAccountSigningKeyPin(configuration.signingPublicKey, for: secretName)
+    }
+
+    /// Persists a peer's account signing key as a TOFU pin in the session context.
+    /// No-op when the key is already pinned, so warm refreshes do not rewrite the blob.
+    private func recordPeerAccountSigningKeyPin(_ key: Data, for secretName: String) async throws {
+        guard !key.isEmpty else { return }
+        _ = try await commitLiveSessionContextMutationIfChanged { context in
+            guard context.peerAccountSigningKeyPins?[secretName] != key else { return false }
+            var pins = context.peerAccountSigningKeyPins ?? [:]
+            pins[secretName] = key
+            context.peerAccountSigningKeyPins = pins
+            return true
         }
     }
 
@@ -2311,6 +2408,78 @@ public extension PQSSession {
 
     /// Fetches the remote peer configuration and refuses recovery emit when the
     /// advertised signing key no longer matches the locally pinned contact.
+    /// The user accepted a peer's new account signing key (reported through
+    /// `peerAccountIdentityChanged`). Re-pins the Contact and the session-context pin to
+    /// `proposedConfiguration`, drops every lane for that peer (frames sealed under the
+    /// old identity stay refused), and refreshes identities from the directory so fresh
+    /// lanes are minted under the new key.
+    ///
+    /// This has to run inside the session: a host that rewrote the Contact in its own
+    /// store left the warm contact list on the old pin, and the forced refresh that
+    /// followed threw `peerSigningKeyOutOfSync` at the user who had just accepted
+    /// (dogfood 2026-10-23).
+    ///
+    /// - Throws: `PQSError.invalidSignature` when the configuration is not internally
+    ///   consistent, `PQSError.cannotFindContact` when the peer is not a Contact.
+    @discardableResult
+    func acknowledgePeerAccountIdentityChange(
+        secretName: String,
+        proposedConfiguration: UserConfiguration
+    ) async throws -> ContactModel {
+        try validateUserConfigurationSignatures(proposedConfiguration)
+        guard let cache else {
+            throw PQSError.databaseNotInitialized
+        }
+        let symmetricKey = try await getDatabaseSymmetricKey()
+        var found: (contact: ContactModel, props: ContactModel.UnwrappedProps)?
+        for contact in try await cache.fetchContacts() {
+            if let props = await contact.props(symmetricKey: symmetricKey), props.secretName == secretName {
+                found = (contact, props)
+                break
+            }
+        }
+        guard let found else {
+            throw PQSError.cannotFindContact
+        }
+        let updated = try ContactModel(
+            id: found.contact.id,
+            props: .init(
+                secretName: secretName,
+                configuration: proposedConfiguration,
+                metadata: found.props.metadata),
+            symmetricKey: symmetricKey)
+        try await cache.updateContact(updated)
+        for identity in try await cache.fetchSessionIdentities() {
+            guard let props = await identity.props(symmetricKey: symmetricKey),
+                  props.secretName == secretName else { continue }
+            try await cache.deleteSessionIdentity(identity.id)
+        }
+        clearPeerTransientState(secretName: secretName)
+        try await recordPeerAccountSigningKeyPin(proposedConfiguration.signingPublicKey, for: secretName)
+        logger.log(
+            level: .error,
+            message: "[acknowledgePeerAccountIdentityChange] user-acknowledged peer account signing key change for \(secretName) newPrefix=\(proposedConfiguration.signingPublicKey.prefix(8).map { String(format: "%02x", $0) }.joined())")
+        auditSink.log(.recovery, "pqs.identity.peerAccountIdentityAcknowledged peer=\(secretName)")
+        _ = try await refreshIdentities(secretName: secretName, forceRefresh: true)
+        // Signal's null message after a session reset: a control frame on the fresh
+        // lane makes every peer device build its own new lane now, not when the user
+        // next types. Without it the peer keeps sending on the ratchet we just
+        // dropped and nothing from it decrypts until our first send (dogfood
+        // 2026-10-24 07:11).
+        do {
+            _ = try await emitSessionReestablishment(
+                kind: .peerRefresh,
+                recipient: .nickname(secretName),
+                scope: .peer(secretName: secretName),
+                forceReemit: true)
+        } catch {
+            logger.log(
+                level: .warning,
+                message: "[acknowledgePeerAccountIdentityChange] lane-rebuild frame to \(secretName) not sent; the peer rebuilds on our next send instead: \(error)")
+        }
+        return updated
+    }
+
     internal func validatePeerAccountSigningKeyAgainstRemote(secretName: String) async throws {
         guard let transportDelegate else {
             throw PQSError.transportNotInitialized
@@ -2327,8 +2496,6 @@ public extension PQSSession {
     func createOneTimeKeys(
         secretName: String,
         deviceId: UUID,
-        x25519Id: String?,
-        mlKEMId: String?,
         configuration: UserConfiguration,
         fetchOneTimeKeys: Bool
     ) async throws -> (x25519: X25519PublicKey?, mlKEM: MLKEMPublicKey){
@@ -2342,39 +2509,19 @@ public extension PQSSession {
             throw PQSError.invalidDeviceIdentity
         }
         let currentDevice = try configuration.deviceWithCurrentKeyBundle(verifiedDevice)
-        let deviceSigningPublicKey = try Curve25519.Signing.PublicKey(rawRepresentation: verifiedDevice.signingPublicKey)
         
         guard let transportDelegate else {
             throw PQSError.transportNotInitialized
         }
         
-            // On Contact Creation this will be false for the requester. The recipient will contained the passed identities, thus containing values.
-        if fetchOneTimeKeys {
-            let keys = try await transportDelegate.fetchOneTimeKeys(for: secretName, deviceId: deviceId.uuidString)
-            // Prefer the consumed key material itself. Looking up only by id against a
-            // stale findConfiguration snapshot can miss keys that were just consumed.
-            let consumedX25519Id = keys.x25519?.id.uuidString ?? x25519Id
-            let consumedMLKEMId = keys.mlKEM?.id.uuidString ?? mlKEMId
-            let fallbackX25519 = try configuration.signedOneTimePublicKeys
-                .first(where: { $0.id.uuidString == consumedX25519Id })?
-                .verified(using: deviceSigningPublicKey)
-            let fallbackMLKEM = try configuration.signedMLKEMOneTimePublicKeys
-                .first(where: { $0.id.uuidString == consumedMLKEMId })?
-                .verified(using: deviceSigningPublicKey)
-            let x25519PublicKey = keys.x25519 ?? fallbackX25519
-            let mlKEMPublicKey = keys.mlKEM ?? fallbackMLKEM ?? currentDevice.finalMLKEMPublicKey
-            return (x25519PublicKey, mlKEMPublicKey)
+        // On Contact Creation this will be false for the requester. A row that consumes
+        // nothing binds no curve key and the final ML-KEM key: a peer's handshake keys
+        // are not published, so its first frame's header supplies them.
+        guard fetchOneTimeKeys else {
+            return (nil, currentDevice.finalMLKEMPublicKey)
         }
-        
-        let x25519PublicKey = try configuration.signedOneTimePublicKeys.first(where: { $0.id.uuidString == x25519Id })?.verified(using: deviceSigningPublicKey)
-
-        var mlKEMPublicKey: MLKEMPublicKey
-        if let signedKey = try configuration.signedMLKEMOneTimePublicKeys.first(where: { $0.id.uuidString == mlKEMId })?.verified(using: deviceSigningPublicKey) {
-            mlKEMPublicKey = signedKey
-        } else {
-            mlKEMPublicKey = currentDevice.finalMLKEMPublicKey
-        }
-        return (x25519PublicKey, mlKEMPublicKey)
+        let keys = try await transportDelegate.fetchOneTimeKeys(for: secretName, deviceId: deviceId.uuidString)
+        return (keys.x25519, keys.mlKEM ?? currentDevice.finalMLKEMPublicKey)
     }
 
     /// Notifies the network of identity creation with associated keys.
@@ -2407,11 +2554,11 @@ public extension PQSSession {
         guard !props.hasRatchetState else { return }
 
         if props.oneTimePublicKey == nil {
-            try await attachPublishedPeerOneTimeKeys(
-                to: &props,
+            (props.oneTimePublicKey, props.mlKEMPublicKey) = try await createOneTimeKeys(
                 secretName: secretName,
-                device: device,
-                configuration: configuration)
+                deviceId: device.deviceId,
+                configuration: configuration,
+                fetchOneTimeKeys: true)
             try await identity.update(props, symmetricKey: symmetricKey)
             try await cache?.updateSessionIdentity(identity)
         }

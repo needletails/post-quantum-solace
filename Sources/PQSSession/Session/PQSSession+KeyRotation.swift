@@ -354,6 +354,10 @@ extension PQSSession {
             // Publish to server *before* persisting local keys. If publish fails, local state stays unchanged
             // and we avoid the INVALIDDEVICECONFIGURATION mismatch (server has old keys, local has new).
             logger.log(level: .debug, message: "Publishing rotated keys to server")
+            // Between publish and local persist, a server-reported signing-key
+            // mismatch is ours to heal by rotating again (see
+            // `recoverFromSigningKeyMismatch`). Outside this window it is not.
+            accountRotationPublishedPendingPersist = true
             let pskData = longTerm.signing.publicKey.rawRepresentation
             guard let rotatingDeviceSigned = allReSigned.first(where: { $0.id == sessionContext.sessionUser.deviceId }) else {
                 throw PQSError.invalidDeviceIdentity
@@ -413,7 +417,8 @@ extension PQSSession {
             }
             
             try await updateRotatedKeySessionContext(sessionContext: sessionContext)
-            
+            accountRotationPublishedPendingPersist = false
+
             // Full compromise rotation changes the account signing key. Replace this
             // device's one-time-key batches before any reestablishment/control messages
             // can make peers fetch keys that were signed by the old identity.
@@ -427,7 +432,6 @@ extension PQSSession {
             // repair flow from that context so reprovisioning/control messages do not
             // carry or re-expose the pre-rotation one-time-key batches.
             sessionContext = try await getSessionContext()
-            await setSessionContext(sessionContext)
             
             guard let cache else {
                 throw PQSError.databaseNotInitialized
@@ -530,17 +534,7 @@ extension PQSSession {
                 if rotateKeyDate <= rotationDate {
                     try await rotateMLKEMFinalKey()
                     
-                    guard let cache else {
-                        throw PQSError.databaseNotInitialized
-                    }
-                    let data = try await cache.fetchLocalSessionContext()
-                    
-                    let symmetricKey = try await getAppSymmetricKey()
-                    guard let configurationData = try crypto.decrypt(data: data, symmetricKey: symmetricKey) else {
-                        throw PQSError.sessionDecryptionError
-                    }
-                    
-                    var sessionContext = try BinaryDecoder().decode(SessionContext.self, from: configurationData)
+                    var sessionContext = try await getSessionContext()
                     await sessionContext.sessionUser.deviceKeys.updateRotateKeysDate(Date())
                     try await updateRotatedKeySessionContext(sessionContext: sessionContext)
                     return true
@@ -748,7 +742,16 @@ extension PQSSession {
         logger.log(level: .warning, message: "Confirmed signing key divergence: local vs server device signing key differ")
         
         if serverDevice.isMasterDevice {
-            logger.log(level: .info, message: "Master device detected; re-rotating keys to re-establish signing key agreement")
+            guard accountRotationPublishedPendingPersist else {
+                // The directory disagrees with us and we did not just rotate. Rotating
+                // here on the directory's word would let it force an identity change
+                // (and a trust prompt on every contact) at will. Surface it instead.
+                logger.log(level: .error, message: "Server reports a different signing key for this master device and no rotation is pending; not rotating automatically")
+                auditSink.log(.recovery, "pqs.identity.serverSigningKeyMismatch action=hostAttention")
+                await sessionDelegate?.accountSigningKeyMismatchRequiresAttention()
+                return
+            }
+            logger.log(level: .info, message: "Master device detected with a rotation pending persist; re-rotating keys to re-establish signing key agreement")
             otkUploadCircuitOpen = false
             otkUploadCircuitOpenedAt = nil
             try await rotateKeysOnPotentialCompromise()
@@ -854,34 +857,25 @@ private extension PQSSession {
             throw PQSError.databaseNotInitialized
         }
         
-        let config = try await cache.fetchLocalSessionContext()
-        
-        let symmetricKey = try await getAppSymmetricKey()
-        guard let configurationData = try crypto.decrypt(data: config, symmetricKey: symmetricKey) else {
-            throw PQSError.sessionDecryptionError
-        }
-        
-        return try BinaryDecoder().decode(SessionContext.self, from: configurationData)
+        return try await currentSessionContext(cache: cache)
     }
     
-    func updateRotatedKeySessionContext(sessionContext: SessionContext) async throws {
-        var sessionContext = sessionContext
-        
+    /// Lands a rotation on the live context as one exclusive commit. `rotated` was read
+    /// before the publish, and the commit lock cannot span that round-trip without
+    /// stalling every inbound commit on the network. So only what rotation owns moves
+    /// over, and whatever the session committed meanwhile stays (one-time keys, host
+    /// state, peer pins).
+    func updateRotatedKeySessionContext(sessionContext rotated: SessionContext) async throws {
         guard let cache else {
             throw PQSError.databaseNotInitialized
         }
         
-        sessionContext.updateSessionUser(sessionContext.sessionUser)
-        await setSessionContext(sessionContext)
-        
-        // Encrypt and persist
-        let encodedData = try BinaryEncoder().encode(sessionContext)
-        let symmetricKey = try await getAppSymmetricKey()
-        guard let encryptedConfig = try crypto.encrypt(data: encodedData, symmetricKey: symmetricKey) else {
-            throw PQSError.sessionEncryptionError
+        try await commitSessionContextMutation(cache: cache) { context in
+            context.sessionUser.deviceKeys.adoptRotatedKeys(from: rotated.sessionUser.deviceKeys)
+            context.activeUserConfiguration.signingPublicKey = rotated.activeUserConfiguration.signingPublicKey
+            context.activeUserConfiguration.signedDevices = rotated.activeUserConfiguration.signedDevices
+            context.activeUserConfiguration.signedDeviceKeyBundles = rotated.activeUserConfiguration.signedDeviceKeyBundles
         }
-        
-        try await cache.updateLocalSessionContext(encryptedConfig)
         logger.log(level: .debug, message: "Updated session context during key rotation")
     }
     

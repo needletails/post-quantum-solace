@@ -31,8 +31,6 @@ import BinaryCodable
 /// ## Usage
 /// ```swift
 /// let keyIds = SynchronizationKeyIdentities(
-///     senderX25519Id: "curve-sender-123",
-///     senderMLKEMId: "mlKEM-sender-456",
 ///     recipientX25519Id: "curve-recipient-789",
 ///     recipientMLKEMId: "mlKEM-recipient-012"
 /// )
@@ -48,16 +46,13 @@ import BinaryCodable
 public struct SynchronizationKeyIdentities: Sendable, Codable {
     /// Optional identifier for the sender's Curve25519 public key.
     ///
-    /// This identifier is used to track the specific Curve25519 key used by the sender
-    /// for message encryption. It may be `nil` if the sender's key is not yet established
-    /// or if using a different key type.
+    /// Only older builds set this. A sender's handshake key is not published, so
+    /// nothing resolves it by id; the field stays for wire compatibility.
     public var senderX25519Id: String?
 
     /// Optional identifier for the sender's MLKEM public key.
     ///
-    /// This identifier is used to track the specific MLKEM key used by the sender
-    /// for post-quantum key exchange. It may be `nil` if the sender's MLKEM key is not
-    /// yet established or if using a different key type.
+    /// Only older builds set this; the field stays for wire compatibility.
     public var senderMLKEMId: String?
 
     /// Required identifier for the recipient's Curve25519 public key.
@@ -137,6 +132,13 @@ public struct SessionReestablishmentEnvelope: Sendable, Codable, Equatable {
     /// account-wide refresh controls.
     public let targetDeviceId: UUID?
 
+    /// Largest epoch accepted from the wire. A peer-chosen `UInt64.max` would
+    /// otherwise trap the receiver's `epoch + 1` response arithmetic before the
+    /// envelope is ledgered, so the spool redelivers it on every relaunch.
+    /// Decoding clamps rather than rejects so unpatched 4.x peers interoperate;
+    /// local emissions never approach this bound.
+    package static let maximumWireEpoch: UInt64 = 1 << 62
+
     public init(
         kind: SessionReestablishmentKind,
         intentId: UUID? = nil,
@@ -178,7 +180,9 @@ public struct SessionReestablishmentEnvelope: Sendable, Codable, Equatable {
         }
         self.kind = kind
         self.intentId = try container.decodeIfPresent(UUID.self, forKey: .intentId)
-        self.epoch = try container.decodeIfPresent(UInt64.self, forKey: .epoch) ?? 0
+        self.epoch = min(
+            try container.decodeIfPresent(UInt64.self, forKey: .epoch) ?? 0,
+            Self.maximumWireEpoch)
         self.emittedAt = try container.decodeIfPresent(Date.self, forKey: .emittedAt) ?? Date()
         self.isResponse = try container.decodeIfPresent(Bool.self, forKey: .isResponse) ?? false
         self.targetDeviceId = try container.decodeIfPresent(UUID.self, forKey: .targetDeviceId)

@@ -14,6 +14,7 @@
 //  post-quantum cryptographic session management capabilities.
 //
 
+import Crypto
 import DoubleRatchetKit
 import Foundation
 import NeedleTailCrypto
@@ -24,25 +25,11 @@ import SessionModels
 /// Inbound-failure classification, quarantine, resend-request throttling,
 /// reestablishment episodes, and accepted-envelope/send-record ledgers.
 extension PQSSession {
-    /// Builds a stable key for peer-scoped automatic rotation throttling.
+    /// Stable "<secretName>|<deviceUUID>" key for peer-device scoped recovery bookkeeping.
     func automaticRotationPeerKey(sender: String, deviceId: UUID) -> String {
         "\(sender)|\(deviceId.uuidString)"
     }
     
-    enum InboundFailureDisposition: Sendable, Equatable {
-        case dropAndIgnore
-        case reconcileThenRequestResend
-        case rotateAndRequestResend
-        case rotate
-    }
-
-    enum InboundFailureKind: Sendable, Equatable {
-        case securityViolation
-        case sessionRepairNeeded
-        case payloadRepairNeeded
-        case dropOrQuarantine
-    }
-
     enum PeerIdentityRefreshImpact: Sendable, Equatable {
         case noSessionImpact
         case resendRecommended
@@ -52,31 +39,6 @@ extension PQSSession {
     struct PeerIdentityRefreshAssessment: Sendable {
         let identities: [SessionIdentity]
         let impact: PeerIdentityRefreshImpact
-    }
-    
-    struct InboundFailureClassification: Sendable {
-        let failureClass: String
-        let disposition: InboundFailureDisposition
-        let kind: InboundFailureKind
-
-        init(
-            failureClass: String,
-            disposition: InboundFailureDisposition,
-            kind: InboundFailureKind? = nil
-        ) {
-            self.failureClass = failureClass
-            self.disposition = disposition
-            self.kind = kind ?? {
-                switch disposition {
-                case .dropAndIgnore:
-                    return .dropOrQuarantine
-                case .reconcileThenRequestResend:
-                    return .sessionRepairNeeded
-                case .rotateAndRequestResend, .rotate:
-                    return .securityViolation
-                }
-            }()
-        }
     }
     
     /// Builds a stable key for inbound failure policy.
@@ -97,6 +59,27 @@ extension PQSSession {
         "\(sender)|\(deviceId.uuidString)|\(failedMessageId)"
     }
     
+    /// Files a failed envelope under its logical message and returns how many earlier
+    /// envelopes of that message failed here. A replay keeps the logical id and mints a new
+    /// envelope id, so this is what lets one rearm with no count of its own.
+    func noteFailedEnvelope(_ message: InboundTaskMessage) -> Int {
+        let messageKey = peerResendRequestKey(
+            sender: message.senderSecretName,
+            deviceId: message.senderDeviceId,
+            failedMessageId: message.resolvedLogicalSharedId)
+        var envelopes = failedEnvelopesByMessageKey[messageKey] ?? []
+        envelopes.insert(message.sharedMessageId)
+        failedEnvelopesByMessageKey[messageKey] = envelopes
+        if failedEnvelopesByMessageKey.count > PQSSessionConstants.recoveryTrackingMaxEntries {
+            let overflow = failedEnvelopesByMessageKey.count
+                - PQSSessionConstants.recoveryTrackingMaxEntries
+            for key in failedEnvelopesByMessageKey.keys.prefix(overflow) {
+                failedEnvelopesByMessageKey.removeValue(forKey: key)
+            }
+        }
+        return envelopes.count - 1
+    }
+
     /// Drops expired entries from inbound-failure policy state.
     func cleanupInboundFailurePolicy(now: Date = Date()) {
         inboundFailurePolicyUntil = inboundFailurePolicyUntil.filter { _, expiry in
@@ -119,6 +102,7 @@ extension PQSSession {
         cleanupInboundFailurePolicy(now: now)
         let key = inboundFailureQuarantineKey(sender: sender, deviceId: deviceId, messageId: messageId)
         inboundFailurePolicyUntil[key] = now.addingTimeInterval(inboundFailurePolicyTTL)
+        boundInboundFailurePolicyTable()
     }
 
     /// Marks an inbound tuple as terminally unrecoverable. Returns `true` only
@@ -158,6 +142,22 @@ extension PQSSession {
             return false
         }
         return now.timeIntervalSince(markedAt) < PQSSessionConstants.terminalInboundOutcomeTTLSeconds
+    }
+
+    func rememberInboundResendSettled(sender: String, deviceId: UUID, sharedId: String, now: Date = Date()) {
+        pruneRecoveryTimestamps(
+            &settledInboundResendAt,
+            ttl: PQSSessionConstants.terminalInboundOutcomeTTLSeconds,
+            now: now)
+        settledInboundResendAt[inboundFailureQuarantineKey(sender: sender, deviceId: deviceId, messageId: sharedId)] = now
+    }
+
+    /// True when a replay already settled this tuple's resend request, so a late
+    /// "unavailable" answer from the sender is stale.
+    func wasInboundResendSettled(sender: String, deviceId: UUID, sharedId: String, now: Date = Date()) -> Bool {
+        let key = inboundFailureQuarantineKey(sender: sender, deviceId: deviceId, messageId: sharedId)
+        guard let settledAt = settledInboundResendAt[key] else { return false }
+        return now.timeIntervalSince(settledAt) < PQSSessionConstants.terminalInboundOutcomeTTLSeconds
     }
 
     /// Clears the terminal mark after content is recovered (late replay landed).
@@ -258,6 +258,7 @@ extension PQSSession {
             failureClass: failureClass
         )
         inboundFailurePolicyUntil[key] = now.addingTimeInterval(inboundFailurePolicyTTL)
+        boundInboundFailurePolicyTable()
     }
 
     /// Records a distinct undecryptable inbound for this peer device and returns
@@ -317,24 +318,15 @@ extension PQSSession {
         return matches.map { String($0.dropFirst(prefix.count)) }
     }
     
-    /// Returns whether automatic key rotation is currently allowed for this peer.
-    func canAttemptAutomaticRotation(sender: String, deviceId: UUID, now: Date = Date()) -> Bool {
-        let peerKey = automaticRotationPeerKey(sender: sender, deviceId: deviceId)
-        if let lastGlobal = lastAutomaticRotationAt, now.timeIntervalSince(lastGlobal) < automaticRotationGlobalCooldown {
-            return false
+    /// Count cap for the TTL-only failure-policy table: unique wire message ids are
+    /// attacker-chosen, so TTL alone does not bound memory under a flood.
+    func boundInboundFailurePolicyTable() {
+        let cap = PQSSessionConstants.recoveryTrackingMaxEntries * 8
+        guard inboundFailurePolicyUntil.count > cap else { return }
+        let overflow = inboundFailurePolicyUntil.count - cap
+        for key in inboundFailurePolicyUntil.sorted(by: { $0.value < $1.value }).prefix(overflow).map(\.key) {
+            inboundFailurePolicyUntil.removeValue(forKey: key)
         }
-        if let lastPeer = lastAutomaticRotationAtByPeer[peerKey], now.timeIntervalSince(lastPeer) < automaticRotationPeerCooldown {
-            return false
-        }
-        return true
-    }
-    
-    /// Records a successful automatic rotation attempt for cooldown gating.
-    func markAutomaticRotationAttempt(sender: String, deviceId: UUID, now: Date = Date()) {
-        let peerKey = automaticRotationPeerKey(sender: sender, deviceId: deviceId)
-        lastAutomaticRotationAt = now
-        pruneRecoveryTimestamps(&lastAutomaticRotationAtByPeer, ttl: automaticRotationPeerCooldown, now: now)
-        lastAutomaticRotationAtByPeer[peerKey] = now
     }
 
     /// Bounds an in-memory recovery bookkeeping map: drops entries whose cooldown/TTL
@@ -371,6 +363,13 @@ extension PQSSession {
         message.message.signed?.data ?? Data(message.sharedMessageId.utf8)
     }
 
+    /// Fixed-size digest of `nackFrameFingerprint` for the persisted accepted
+    /// ledger (`AcceptedEnvelopeRecord.frameFingerprint`), so a row never
+    /// carries the ciphertext itself.
+    static func frameFingerprintDigest(for message: InboundTaskMessage) -> Data {
+        Data(SHA256.hash(data: nackFrameFingerprint(for: message)))
+    }
+
     /// Remember the frame fingerprint when a NACK is queued/submitted so rearm can
     /// distinguish backlog redelivery from new sender orphan material.
     func rememberNackFrameFingerprint(
@@ -403,14 +402,15 @@ extension PQSSession {
         sender: String,
         deviceId: UUID,
         failedMessageId: String,
+        earlierFailedEnvelopes: Int = 0,
         currentFingerprint: Data,
         now: Date = Date()
     ) -> Bool {
-        let attempts = resendRequestSubmissionCount(
+        let attempts = max(earlierFailedEnvelopes, resendRequestSubmissionCount(
             sender: sender,
             deviceId: deviceId,
             failedMessageId: failedMessageId,
-            now: now)
+            now: now))
         let requestKey = peerResendRequestKey(
             sender: sender,
             deviceId: deviceId,
@@ -679,7 +679,8 @@ extension PQSSession {
         let verified = lastVerifiedDeviceIdsBySecretName[sender] ?? []
         if StaleInboundDevicePolicy.shouldDrop(
             senderDeviceId: deviceId,
-            verifiedDeviceIds: verified)
+            verifiedDeviceIds: verified,
+            source: verifiedDeviceIdsSource(for: sender))
         {
             await dropReplacedDeviceInbound(
                 sender: sender,
@@ -711,7 +712,8 @@ extension PQSSession {
         let verified = lastVerifiedDeviceIdsBySecretName[sender] ?? []
         if StaleInboundDevicePolicy.shouldDrop(
             senderDeviceId: deviceId,
-            verifiedDeviceIds: verified)
+            verifiedDeviceIds: verified,
+            source: verifiedDeviceIdsSource(for: sender))
         {
             await dropReplacedDeviceInbound(
                 sender: sender,
@@ -756,7 +758,7 @@ extension PQSSession {
     }
 
     /// Lane prune already decided this device is gone. Clear its pending
-    /// resends and tell the host so the durable ledger cannot rearm them.
+    /// resends and tell the host so its placeholder rows cannot rearm them.
     func dropPendingResendsForRemovedDevice(sender: String, deviceId: UUID) async {
         let pending = await takePendingResendsAfterReestablishment(
             sender: sender,
@@ -774,7 +776,7 @@ extension PQSSession {
     private enum ReplacedDeviceHostSignal: Sendable {
         /// New inbound miss: delete the spool copy without a placeholder.
         case purgeSpool
-        /// Pending id or relaunch rearm: clear the durable recovery ledger.
+        /// Pending id or relaunch rearm: retire the host's placeholder row.
         case terminal
     }
 
@@ -1125,52 +1127,75 @@ extension PQSSession {
         return nil
     }
 
+    /// Resolves the id a resend request cites to the envelope record it names for
+    /// the requesting device: by envelope id (§4.1), else by logical shared id — a
+    /// host re-arm from a placeholder row cites the logical id (S12a). Either
+    /// way the record must be one this device addressed to that device.
+    func outboundDeviceSendRecord(
+        citedId: String,
+        requestingDeviceId: UUID
+    ) async -> OutboundDeviceSendRecord? {
+        if let record = await outboundDeviceSendRecord(envelopeMessageId: citedId) {
+            return record
+        }
+        return await outboundDeviceSendRecord(sharedId: citedId, recipientDeviceId: requestingDeviceId)
+    }
+
+    /// Whether this sender device already had the frame accepted: by envelope id,
+    /// or, when `frameFingerprint` is given, by the signed payload under any
+    /// envelope id. The id rides outside the signature, so a redelivery can
+    /// arrive under a fresh one; the signed bytes cannot change.
     func hasAcceptedEnvelope(
         senderSecretName: String,
         senderDeviceId: UUID,
-        envelopeMessageId: String
+        envelopeMessageId: String,
+        frameFingerprint: Data? = nil
     ) async throws -> Bool {
         let key = AcceptedEnvelopeKey(
             senderSecretName: senderSecretName,
             senderDeviceId: senderDeviceId,
-            envelopeMessageId: envelopeMessageId)
+            envelopeMessageId: envelopeMessageId,
+            frameFingerprint: frameFingerprint)
         if AcceptedEnvelopeLedgerPolicy.shouldAckAndDrop(key: key, accepted: acceptedEnvelopeKeys) {
             return true
         }
         guard let cache else { throw PQSError.databaseNotInitialized }
-        if let stored = try await cache.fetchAcceptedEnvelope(
+        var stored = try await cache.fetchAcceptedEnvelope(
             senderSecretName: senderSecretName,
             senderDeviceId: senderDeviceId,
-            envelopeMessageId: envelopeMessageId
-        ) {
-            rememberAcceptedEnvelopeKey(stored.storageKey)
-            return true
+            envelopeMessageId: envelopeMessageId)
+        if stored == nil, let frameFingerprint {
+            // Hosts that do not persist the fingerprint answer nil here.
+            stored = try await cache.fetchAcceptedEnvelope(
+                senderSecretName: senderSecretName,
+                senderDeviceId: senderDeviceId,
+                frameFingerprint: frameFingerprint)
         }
-        return false
+        guard let stored else { return false }
+        rememberAcceptedEnvelope(stored)
+        return true
     }
 
-    func markEnvelopeAccepted(
-        senderSecretName: String,
-        senderDeviceId: UUID,
-        envelopeMessageId: String,
-        logicalSharedId: String
-    ) async throws {
+    /// Records `inboundTask` as accepted: its envelope id, logical id and the
+    /// digest of its signed payload.
+    func markEnvelopeAccepted(_ inboundTask: InboundTaskMessage) async throws {
         guard AcceptedEnvelopeLedgerPolicy.shouldMarkAccepted(
             decryptSucceeded: true,
             payloadDecoded: true,
             hostHandlingSucceeded: true
         ) else { return }
         let record = AcceptedEnvelopeRecord(
-            senderSecretName: senderSecretName,
-            senderDeviceId: senderDeviceId,
-            envelopeMessageId: envelopeMessageId,
-            logicalSharedId: logicalSharedId)
+            senderSecretName: inboundTask.senderSecretName,
+            senderDeviceId: inboundTask.senderDeviceId,
+            envelopeMessageId: inboundTask.sharedMessageId,
+            logicalSharedId: inboundTask.resolvedLogicalSharedId,
+            frameFingerprint: Self.frameFingerprintDigest(for: inboundTask))
         // Durability precedes the in-memory marker and transport ACK. If this
         // write fails, the caller must not delete the spool entry.
         guard let cache else { throw PQSError.databaseNotInitialized }
         try await cache.upsertAcceptedEnvelope(record)
-        rememberAcceptedEnvelopeKey(record.storageKey)
-        auditSink.log(.recovery, "pqs.recovery.envelopeAccepted sender=\(senderSecretName) deviceId=\(senderDeviceId.uuidString) envelope=\(envelopeMessageId) logical=\(logicalSharedId)",
+        rememberAcceptedEnvelope(record)
+        auditSink.log(.recovery, "pqs.recovery.envelopeAccepted sender=\(record.senderSecretName) deviceId=\(record.senderDeviceId.uuidString) envelope=\(record.envelopeMessageId) logical=\(record.logicalSharedId)",
             level: .debug)
     }
 
@@ -1181,6 +1206,13 @@ extension PQSSession {
         }
         acceptedEnvelopeKeys.removeAll(keepingCapacity: true)
         acceptedEnvelopeKeyOrder.removeAll(keepingCapacity: true)
+    }
+
+    /// Warms every key a lookup may match the row by (envelope id, fingerprint).
+    private func rememberAcceptedEnvelope(_ record: AcceptedEnvelopeRecord) {
+        for key in record.lookupKeys {
+            rememberAcceptedEnvelopeKey(key)
+        }
     }
 
     private func rememberAcceptedEnvelopeKey(_ key: String) {
@@ -1241,7 +1273,7 @@ extension PQSSession {
     /// The persist branch already clears the satisfied id via
     /// `takePendingResendsAfterReestablishment(satisfiedSharedMessageId:)`.
     /// Without this, a control frame that decrypts keeps its pending NACK,
-    /// re-NACKs on later drains, and can hit `resendSubmissionCap` /
+    /// re-NACKs on later drains, and can hit the resend cap /
     /// `oobUnavailable` after the content was already accepted. Does not end
     /// the episode or drain sibling NACKs.
     func settlePendingResendForAcceptedEnvelope(
@@ -1272,7 +1304,7 @@ extension PQSSession {
     /// (S12). Matching only on the envelope therefore never settles a replay:
     /// the original envelope stays pending, is re-NACKed at every drain boundary
     /// (`offlineReplayComplete`, next successful decrypt, peerRefresh response),
-    /// the sender replays again, and the loop only ends at `resendSubmissionCap`
+    /// the sender replays again, and the loop only ends at the resend cap
     /// — observed as repeated `resendRequestReceived` for identical ids after the
     /// content had already been delivered (dogfood 2026-09-24, same-account
     /// sibling bootstrap; also cross-account `sunflower`/`sdx26`).
@@ -1316,6 +1348,7 @@ extension PQSSession {
             let settledEnvelope = pending.failedSharedMessageId
             settledIds.append(settledEnvelope)
             clearInboundTerminalOutcome(sender: sender, deviceId: deviceId, sharedId: settledEnvelope)
+            rememberInboundResendSettled(sender: sender, deviceId: deviceId, sharedId: settledEnvelope, now: now)
             let priorFailureClasses = takeInboundFailureClasses(
                 sender: sender,
                 deviceId: deviceId,
@@ -1433,7 +1466,7 @@ extension PQSSession {
                 envelopeMessageIds: envelopeMessageIds)
             auditSink.log(
                 .recovery,
-                "pqs.recovery.resendUnavailableEmitFailed requester=\(requester) deviceId=\(deviceId.uuidString) unavailableCount=\(envelopeMessageIds.count) error=\(error) reason=\(reason)")
+                "pqs.recovery.resendUnavailableEmitFailed requester=\(requester) deviceId=\(deviceId.uuidString) unavailableCount=\(envelopeMessageIds.count) error=\(PQSAuditRedaction.describe(error)) reason=\(reason)")
             return false
         }
     }

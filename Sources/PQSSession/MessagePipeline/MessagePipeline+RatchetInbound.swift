@@ -63,204 +63,171 @@ extension MessagePipeline {
         inboundTask: InboundTaskMessage,
         session: PQSSession
     ) async throws {
+        // A waiting token makes this job the frame's archive pass. It is spent before
+        // any exit: a frame dropped below never reaches the pass, and the evidence the
+        // token carries must not outlive the job.
+        let frameFingerprint = PQSSession.nackFrameFingerprint(for: inboundTask)
+        let carriedFailures = archivedInboundFallbackPasses.removeValue(forKey: ArchivedInboundFallbackToken(
+            senderSecretName: inboundTask.senderSecretName,
+            senderDeviceId: inboundTask.senderDeviceId,
+            envelopeMessageId: inboundTask.sharedMessageId,
+            fingerprint: frameFingerprint).storageKey)
+
         // T13: accepted-envelope ledger covers non-persisted successes (nudgeLocal).
         // Re-emit spool ACK; never re-enter ratchet / NACK / remint.
+        // The envelope id is transport metadata and a replay can carry a fresh
+        // one, so the ledger is also asked by the signed payload: an accepted
+        // frame must never reach lane selection again, where its still-valid
+        // PQXDH header could bootstrap a blank and demote the established lane.
+        // The ledger knows these bytes, not the chat row they name, so a resend
+        // pending for the logical id stays for the drain to settle.
         if try await session.hasAcceptedEnvelope(
             senderSecretName: inboundTask.senderSecretName,
             senderDeviceId: inboundTask.senderDeviceId,
-            envelopeMessageId: inboundTask.sharedMessageId
+            envelopeMessageId: inboundTask.sharedMessageId,
+            frameFingerprint: PQSSession.frameFingerprintDigest(for: inboundTask)
         ) {
             audit(.recovery, "pqs.recovery.redeliveryDropped reason=alreadyAccepted sharedId=\(inboundTask.sharedMessageId) logical=\(inboundTask.resolvedLogicalSharedId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
-            let acceptedSharedId = inboundTask.sharedMessageId
-            let acceptedDelegate = await session.sessionDelegate
-            await session.scheduleTransportProtocolWork {
-                await acceptedDelegate?.inboundCiphertextAccepted(sharedMessageId: acceptedSharedId)
-            }
+            await acknowledgeAcceptedInbound(inboundTask, session: session)
             return
         }
 
-        // Redelivery ingress guard: offline queues redeliver un-ACKed frames on
-        // every reconnect. Lookup by logical id (chat row) with sender-device match.
-        // Waiting/failed recovery placeholders must NOT short-circuit — orphan
-        // resend heals by decrypting into that same sharedId.
-        let logicalLookupId = inboundTask.resolvedLogicalSharedId
-        if let existing = try await session.cache?.fetchMessageIfExists(sharedId: logicalLookupId) {
-            let databaseSymmetricKey = try await session.getDatabaseSymmetricKey()
-            if let existingProps = await existing.props(symmetricKey: databaseSymmetricKey),
-               existingProps.senderSecretName == inboundTask.senderSecretName,
-               existingProps.senderDeviceId == inboundTask.senderDeviceId,
-               !Self.isReplaceableInboundRecoveryPlaceholder(existingProps)
-            {
-                audit(.recovery, "pqs.recovery.redeliveryDropped reason=alreadyPersisted sharedId=\(inboundTask.sharedMessageId) logical=\(logicalLookupId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
-                try await session.markEnvelopeAccepted(
-                    senderSecretName: inboundTask.senderSecretName,
-                    senderDeviceId: inboundTask.senderDeviceId,
-                    envelopeMessageId: inboundTask.sharedMessageId,
-                    logicalSharedId: logicalLookupId)
-                let acceptedSharedId = inboundTask.sharedMessageId
-                let acceptedDelegate = await session.sessionDelegate
-                await session.scheduleTransportProtocolWork {
-                    await acceptedDelegate?.inboundCiphertextAccepted(sharedMessageId: acceptedSharedId)
-                }
-                return
-            }
-        }
-
         let verificationResult = try await verifyEncryptedMessage(session: session, inboundTask: inboundTask)
+        let inboundHeader = verificationResult.ratchetMessage.header
         let rollbackSymmetricKey = try await session.getDatabaseSymmetricKey()
-        let rollbackPeerIdentities = try await session.cache?.fetchSessionIdentities().asyncFilter { identity in
-            guard let props = await identity.props(symmetricKey: rollbackSymmetricKey) else {
-                return false
-            }
-            return props.secretName == inboundTask.senderSecretName
-                && props.deviceId == inboundTask.senderDeviceId
-        } ?? []
+        var laneStats = InboundLaneSelectionStats(
+            sharedId: inboundTask.sharedMessageId,
+            pass: .activeFirst,
+            fingerprint: frameFingerprint)
+
+        // One store read and one props decrypt per row for the whole frame. The
+        // rollback set, the active/archived split, the blank dedupe and the header
+        // match all read from this list instead of re-decrypting per filter.
+        var peerLanes: [InboundLane] = []
+        for identity in try await session.cache?.fetchSessionIdentities() ?? [] {
+            laneStats.identityRowsScanned += 1
+            laneStats.propsDecrypts += 1
+            guard let props = await identity.props(symmetricKey: rollbackSymmetricKey),
+                  props.secretName == inboundTask.senderSecretName,
+                  props.deviceId == inboundTask.senderDeviceId
+            else { continue }
+            peerLanes.append(InboundLane(identity: identity, props: props, header: inboundHeader))
+        }
+        let rollbackPeerIdentities = peerLanes.map(\.identity)
+        // The host store owns row uniqueness; a duplicate id must not trap inbound.
         let rollbackIdentityData = Dictionary(
-            uniqueKeysWithValues: rollbackPeerIdentities.map { ($0.id, $0.data) })
+            rollbackPeerIdentities.map { ($0.id, $0.data) },
+            uniquingKeysWith: { _, last in last })
         
+        // Set when no lane can open this frame and no pass is left to try.
+        var decryptFailedTerminally = false
+
+        // Everything up until this point delt with message recovery, meaning if a message was in a state of non recovery then we tried to recover that message stored in the SessionWorkCoordinator(via 2 different enqueue methods scheduleTransportProtocolWork and scheduleBackgroundWork messages use scheduleBackgroundWork via setConnectivity which reloads the job queue) ran on the background if we are a new message all of that recovery work is skipped and we start here.
         do {
-            // Inbound decrypt: try the preferred/current session, then other
-            // actives, then inactive sessions. Whichever decrypts becomes current
-            // (activate = promote inactive / demote sibling actives).
+            // Inbound decrypt: try the preferred/current session if it has state,
+            // then other actives, inactive sessions, then state-less rows. Whichever
+            // decrypts becomes current (activate = promote inactive / demote sibling
+            // actives).
             let preferredSessionIdentity = verificationResult.sessionIdentity
-            let preferredSessionIdentityDataBeforeAttempt = preferredSessionIdentity.data
-            var decryptionSessionIdentity = preferredSessionIdentity
-            var decryptedData: Data
-            do {
-                try await initializeRecipient(
-                    sessionIdentity: preferredSessionIdentity,
-                    session: session,
-                    ratchetMessage: verificationResult.ratchetMessage)
-                
-                decryptedData = try await ratchetManager.decrypt(
-                    verificationResult.ratchetMessage,
-                    sessionId: preferredSessionIdentity.id)
-            } catch {
-                let preferredError = error
-                try await restoreSessionIdentityData(
-                    preferredSessionIdentity,
-                    data: preferredSessionIdentityDataBeforeAttempt,
-                    session: session,
-                    reason: "preferred inbound decrypt failed before multi-session fallback")
-                let databaseSymmetricKey = try await session.getDatabaseSymmetricKey()
-                let activeIdentities = try await session.getSessionIdentities(
-                    with: inboundTask.senderSecretName)
-                let alternateActiveIdentities = await activeIdentities.asyncFilter { identity in
-                    guard identity.id != preferredSessionIdentity.id,
-                          let props = await identity.props(symmetricKey: databaseSymmetricKey)
-                    else {
-                        return false
-                    }
-                    return props.deviceId == inboundTask.senderDeviceId
+            let preferredLane: InboundLane
+            if let lane = peerLanes.first(where: { $0.identity.id == preferredSessionIdentity.id }) {
+                preferredLane = lane
+            } else {
+                laneStats.propsDecrypts += 1
+                guard let props = await preferredSessionIdentity.props(symmetricKey: rollbackSymmetricKey) else {
+                    throw DoubleRatchetKit.CryptoError.propsError
                 }
-                // Inbound try-all: stateful Active → Archives → state-less Active.
+                preferredLane = InboundLane(identity: preferredSessionIdentity, props: props, header: inboundHeader)
+            }
+            var decryptionSessionIdentity = preferredSessionIdentity
+            // Per-candidate failure classes for the rollback audit and terminal
+            // error. Without this the try-all loop swallows every alternate.
+            var attemptFailures: [InboundAttemptFailure] = []
+            let frameEpochHolders = (peerLanes + [preferredLane]).filter(\.holdsFrameEpoch)
+
+            var decryptedData: Data
+            if preferredLane.hasRatchetState, let data = await attemptInboundDecrypt(
+                preferredLane, kind: "preferred", frame: verificationResult, fingerprint: frameFingerprint,
+                frameEpochHolders: frameEpochHolders, session: session, stats: &laneStats, failures: &attemptFailures)
+            {
+                decryptedData = data
+            } else {
+                // Inbound try-all: stateful Active → archived rows that belong to the
+                // frame → state-less rows, the preferred one included → ensured blank.
                 // Blank PQXDH runs only on state-less rows already in (or ensured into)
                 // the device record — not a gated post-failure matching mint.
                 //
-                // activeFirstInboundPass: try actives + state-less first. Archive walk is
+                // Within each tier, lanes whose stored remote keys match the frame
+                // header go first (stable), so the common case decrypts on the first
+                // or second attempt. Tiers never reorder against each other.
+                //
+                // activeFirstInboundPass: try actives, the archived rows holding the
+                // frame's epoch and state-less rows first. The full archive walk is
                 // deferred to a `.background` job via deferArchivedInboundFallback so
                 // fresher `.urgent` ciphertext is not HOL-blocked on the single consumer.
-                let statefulAlternates = await alternateActiveIdentities.asyncFilter { identity in
-                    (await identity.props(symmetricKey: databaseSymmetricKey))?.hasRatchetState == true
-                }
-                let stateLessAlternates = await alternateActiveIdentities.asyncFilter { identity in
-                    (await identity.props(symmetricKey: databaseSymmetricKey))?.hasRatchetState != true
-                }
-                let archivedIdentities = try await session.fetchArchivedSessionIdentities(
-                    secretName: inboundTask.senderSecretName,
-                    deviceId: inboundTask.senderDeviceId)
-                let archiveToken = ArchivedInboundFallbackToken(
-                    senderSecretName: inboundTask.senderSecretName,
-                    senderDeviceId: inboundTask.senderDeviceId,
-                    envelopeMessageId: inboundTask.sharedMessageId,
-                    fingerprint: PQSSession.nackFrameFingerprint(for: inboundTask))
-                let includeArchivedFallback =
-                    archivedInboundFallbackPasses.contains(archiveToken.storageKey)
-                    || archivedInboundFallbackPasses.contains(inboundTask.sharedMessageId)
+                let alternates = peerLanes.filter { !$0.isArchived && $0.identity.id != preferredSessionIdentity.id }
+                let statefulAlternates = InboundLaneSelectionPolicy.orderedByHeaderMatch(
+                    alternates.filter(\.hasRatchetState), rank: \.headerMatch.rank)
+                let stateLessAlternates = InboundLaneSelectionPolicy.orderedByHeaderMatch(
+                    alternates.filter { !$0.hasRatchetState }, rank: \.headerMatch.rank)
+                // Archives newest-first (sessionContextId desc), then header match.
+                let archivedLanes = InboundLaneSelectionPolicy.orderedByHeaderMatch(
+                    peerLanes.filter(\.isArchived).sorted { $0.props.sessionContextId > $1.props.sessionContextId },
+                    rank: \.headerMatch.rank)
+                let archivedBlanks = archivedLanes.filter { !$0.hasRatchetState }
+                let stateLessPreferred = preferredLane.hasRatchetState ? [] : [(lane: preferredLane, kind: "preferred")]
+                // Active-first never walks full archives, but blankForHeaderExists
+                // counts archived blanks. Include the single header-matched archived
+                // blank in the active pass so demoted blanks are not invisible until
+                // a (possibly exhausted) archive defer.
+                let headerMatchedArchivedBlank = archivedBlanks.first(where: \.matchesHeaderKeys)
+
+                let includeArchivedFallback = carriedFailures != nil
                 if includeArchivedFallback {
-                    archivedInboundFallbackPasses.remove(archiveToken.storageKey)
-                    archivedInboundFallbackPasses.remove(inboundTask.sharedMessageId)
+                    laneStats.pass = .archived
                 }
                 // Mark exhausted when this pass actually walks archives (success or
                 // total failure). Prevents re-defer on the same ciphertext.
                 let shouldMarkArchivePassExhausted = includeArchivedFallback
 
                 var fallbackData: Data?
-                // Per-candidate failure classes for the rollback audit and terminal
-                // error. Without this the try-all loop swallows every alternate.
-                var attemptFailures: [(label: String, error: Error)] = [
-                    ("preferred:\(preferredSessionIdentity.id.uuidString.prefix(8))", preferredError)
-                ]
-
-                func tryDecryptCandidates(
-                    _ candidates: [(identity: SessionIdentity, kind: String)]
-                ) async {
-                    for candidate in candidates {
-                        let fallbackIdentity = candidate.identity
-                        let fallbackDataBeforeAttempt = fallbackIdentity.data
-                        do {
-                            try await initializeRecipient(
-                                sessionIdentity: fallbackIdentity,
-                                session: session,
-                                ratchetMessage: verificationResult.ratchetMessage)
-
-                            let data = try await ratchetManager.decrypt(
-                                verificationResult.ratchetMessage,
-                                sessionId: fallbackIdentity.id)
-                            logger.log(
-                                level: .info,
-                                message: "\(candidate.kind) identity fallback succeeded for \(inboundTask.senderSecretName) (\(inboundTask.senderDeviceId))")
-                            decryptionSessionIdentity = fallbackIdentity
-                            fallbackData = data
-                            return
-                        } catch {
-                            attemptFailures.append((
-                                "\(candidate.kind):\(fallbackIdentity.id.uuidString.prefix(8))",
-                                error))
-                            try? await restoreSessionIdentityData(
-                                fallbackIdentity,
-                                data: fallbackDataBeforeAttempt,
-                                session: session,
-                                reason: "inbound identity fallback attempt failed")
-                        }
-                    }
-                }
-
-                let inboundHeader = verificationResult.ratchetMessage.header
-                let archivedBlanks = await archivedIdentities.asyncFilter { identity in
-                    (await identity.props(symmetricKey: databaseSymmetricKey))?.hasRatchetState != true
-                }
-                // Active-first never walks full archives, but blankForHeaderExists
-                // counts archived blanks. Include the single header-matched archived
-                // blank in the active pass so demoted blanks are not invisible until
-                // a (possibly exhausted) archive defer.
-                let headerMatchedArchivedBlank = await archivedBlanks.asyncFirst(where: { identity in
-                    guard let props = await identity.props(symmetricKey: databaseSymmetricKey) else {
-                        return false
-                    }
-                    return props.longTermPublicKey == inboundHeader.remoteLongTermPublicKey
-                        && props.oneTimePublicKey?.id == inboundHeader.remoteOneTimePublicKey?.id
-                })
-
+                let candidates: [(lane: InboundLane, kind: String)]
                 if includeArchivedFallback {
-                    // Background pass: archives only (actives already failed).
-                    await tryDecryptCandidates(
-                        archivedIdentities.map { (identity: $0, kind: "archived") })
+                    // Background pass: archives only (actives already failed), and
+                    // every stateful row before a blank can be judged against it.
+                    candidates = (archivedLanes.filter(\.hasRatchetState) + archivedBlanks)
+                        .map { (lane: $0, kind: "archived") } + stateLessPreferred
                 } else {
                     // activeFirstInboundPass — decryptInboundActiveOnly candidates,
-                    // plus header-matched archived blank when policy allows.
+                    // the archived rows that belong to this frame (holders of its epoch,
+                    // then the header-matched archived blank when policy allows), then
+                    // state-less rows.
                     var activeFirstCandidates =
-                        statefulAlternates.map { (identity: $0, kind: "active") }
-                        + stateLessAlternates.map { (identity: $0, kind: "stateLess") }
+                        statefulAlternates.map { (lane: $0, kind: "active") }
+                        + archivedLanes.filter(\.holdsFrameEpoch).map { (lane: $0, kind: "archivedHolder") }
                     if let matched = headerMatchedArchivedBlank,
                        InboundInitiatingSlotPolicy.shouldTryArchivedHeaderMatchBeforeEnsureSkip(
                            blankForHeaderExists: true,
                            matchedIsArchived: true,
                            includeArchivedFallback: false)
                     {
-                        activeFirstCandidates.append((identity: matched, kind: "archivedHeaderMatch"))
+                        activeFirstCandidates.append((lane: matched, kind: "archivedHeaderMatch"))
                     }
-                    await tryDecryptCandidates(activeFirstCandidates)
+                    candidates = activeFirstCandidates
+                        + stateLessPreferred
+                        + stateLessAlternates.map { (lane: $0, kind: "stateLess") }
+                }
+                for candidate in candidates {
+                    guard let data = await attemptInboundDecrypt(
+                        candidate.lane, kind: candidate.kind, frame: verificationResult, fingerprint: frameFingerprint,
+                        frameEpochHolders: frameEpochHolders, session: session, stats: &laneStats, failures: &attemptFailures)
+                    else { continue }
+                    logger.log(
+                        level: .info,
+                        message: "\(candidate.kind) identity fallback succeeded for \(inboundTask.senderSecretName) (\(inboundTask.senderDeviceId))")
+                    decryptionSessionIdentity = candidate.lane.identity
+                    fallbackData = data
+                    break
                 }
 
                 // Every existing row failed. The receiver must always be able to
@@ -272,78 +239,57 @@ extension MessagePipeline {
                 // header already exists (it just failed in try-all above), a fresh
                 // one would fail identically, so redelivered copies don't mint storms.
                 if fallbackData == nil, !includeArchivedFallback {
-                    if let preferredProps = await preferredSessionIdentity.props(
-                        symmetricKey: databaseSymmetricKey)
+                    let preferredProps = preferredLane.props
+                    var blankRows = stateLessAlternates
+                    if !preferredProps.hasRatchetState {
+                        blankRows.append(preferredLane)
+                    }
+                    // Archived blanks count too: a prior ensured blank demoted by a
+                    // sibling's activation is still in the try-all set above, so a
+                    // fresh mint for the same header would fail identically. Without
+                    // this, every activate-then-fail cycle mints a new blank whose
+                    // archival evicts a real stateful snapshot at the retention cap.
+                    blankRows.append(contentsOf: archivedBlanks)
+                    let blankForHeaderExists = blankRows.contains(where: \.matchesHeaderKeys)
+                    if !InboundInitiatingSlotPolicy.shouldEnsureInboundBlank(
+                        blankForHeaderExists: blankForHeaderExists)
                     {
-                        let header = inboundHeader
-                        var blankRows = stateLessAlternates
-                        if !preferredProps.hasRatchetState {
-                            blankRows.append(preferredSessionIdentity)
-                        }
-                        // Archived blanks count too: a prior ensured blank demoted by a
-                        // sibling's activation is still in the try-all set above, so a
-                        // fresh mint for the same header would fail identically. Without
-                        // this, every activate-then-fail cycle mints a new blank whose
-                        // archival evicts a real stateful snapshot at the retention cap.
-                        blankRows.append(contentsOf: archivedBlanks)
-                        let blankForHeaderExists = await blankRows.asyncFirst(where: { identity in
-                            guard let props = await identity.props(symmetricKey: databaseSymmetricKey) else {
-                                return false
-                            }
-                            return props.longTermPublicKey == header.remoteLongTermPublicKey
-                                && props.oneTimePublicKey?.id == header.remoteOneTimePublicKey?.id
-                        }) != nil
-                        if !InboundInitiatingSlotPolicy.shouldEnsureInboundBlank(
-                            blankForHeaderExists: blankForHeaderExists)
-                        {
-                            audit(.recovery, "pqs.recovery.inboundInitiatingSlotEnsureSkipped reason=blankForHeaderExists peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
-                        } else {
-                            do {
-                                let ensured = try await session.ensureInboundInitiatingSessionIdentity(
-                                    secretName: inboundTask.senderSecretName,
-                                    deviceId: inboundTask.senderDeviceId,
-                                    longTermPublicKey: header.remoteLongTermPublicKey,
-                                    signingPublicKey: preferredProps.signingPublicKey,
-                                    oneTimePublicKey: header.remoteOneTimePublicKey,
-                                    mlKEMPublicKey: header.remoteMLKEMPublicKey,
-                                    deviceNameHint: preferredProps.deviceName)
-                                audit(.recovery, "pqs.recovery.inboundInitiatingSlotEnsured peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString) sessionId=\(ensured.id.uuidString)")
-                                let ensuredDataBeforeAttempt = ensured.data
-                                do {
-                                    try await initializeRecipient(
-                                        sessionIdentity: ensured,
-                                        session: session,
-                                        ratchetMessage: verificationResult.ratchetMessage)
-                                    let data = try await ratchetManager.decrypt(
-                                        verificationResult.ratchetMessage,
-                                        sessionId: ensured.id)
-                                    logger.log(
-                                        level: .info,
-                                        message: "stateLess identity fallback succeeded for \(inboundTask.senderSecretName) (\(inboundTask.senderDeviceId))")
-                                    decryptionSessionIdentity = ensured
-                                    fallbackData = data
-                                } catch {
-                                    attemptFailures.append((
-                                        "ensured:\(ensured.id.uuidString.prefix(8))",
-                                        error))
-                                    try? await restoreSessionIdentityData(
-                                        ensured,
-                                        data: ensuredDataBeforeAttempt,
-                                        session: session,
-                                        reason: "inbound identity fallback attempt failed")
-                                }
-                            } catch {
+                        audit(.recovery, "pqs.recovery.inboundInitiatingSlotEnsureSkipped reason=blankForHeaderExists peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
+                    } else {
+                        do {
+                            let ensured = try await session.ensureInboundInitiatingSessionIdentity(
+                                secretName: inboundTask.senderSecretName,
+                                deviceId: inboundTask.senderDeviceId,
+                                longTermPublicKey: inboundHeader.remoteLongTermPublicKey,
+                                signingPublicKey: preferredProps.signingPublicKey,
+                                oneTimePublicKey: inboundHeader.remoteOneTimePublicKey,
+                                mlKEMPublicKey: inboundHeader.remoteMLKEMPublicKey,
+                                deviceNameHint: preferredProps.deviceName)
+                            audit(.recovery, "pqs.recovery.inboundInitiatingSlotEnsured peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString) sessionId=\(ensured.id.uuidString)")
+                            laneStats.identityRowsScanned += 1
+                            laneStats.propsDecrypts += 1
+                            if let ensuredProps = await ensured.props(symmetricKey: rollbackSymmetricKey),
+                               let data = await attemptInboundDecrypt(
+                                   InboundLane(identity: ensured, props: ensuredProps, header: inboundHeader),
+                                   kind: "ensured", frame: verificationResult, fingerprint: frameFingerprint,
+                                   frameEpochHolders: frameEpochHolders, session: session, stats: &laneStats, failures: &attemptFailures)
+                            {
                                 logger.log(
-                                    level: .warning,
-                                    message: "pqs.recovery.inboundInitiatingSlotEnsureFailed peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId) error=\(error)")
-                                audit(.recovery, "pqs.recovery.inboundInitiatingSlotEnsureFailed peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString) error=\(error)")
+                                    level: .info,
+                                    message: "stateLess identity fallback succeeded for \(inboundTask.senderSecretName) (\(inboundTask.senderDeviceId))")
+                                decryptionSessionIdentity = ensured
+                                fallbackData = data
                             }
+                        } catch {
+                            logger.log(
+                                level: .warning,
+                                message: "pqs.recovery.inboundInitiatingSlotEnsureFailed peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId) error=\(error)")
+                            audit(.recovery, "pqs.recovery.inboundInitiatingSlotEnsureFailed peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString) error=\(PQSAuditRedaction.describe(error))")
                         }
                     }
                 }
 
                 guard let data = fallbackData else {
-                    let frameFingerprint = PQSSession.nackFrameFingerprint(for: inboundTask)
                     if shouldMarkArchivePassExhausted {
                         markArchivedInboundFallbackExhausted(
                             sharedId: inboundTask.sharedMessageId,
@@ -353,36 +299,51 @@ extension MessagePipeline {
                     }
                     // Active-first miss with archives remaining: defer archive try-all
                     // to a background job so urgent inbound can proceed.
-                    if !includeArchivedFallback, !archivedIdentities.isEmpty {
-                        await deferArchivedInboundFallback(
+                    var archivePassQueued = false
+                    if !includeArchivedFallback, !archivedLanes.isEmpty {
+                        archivePassQueued = await deferArchivedInboundFallback(
                             inboundTask: inboundTask,
+                            failures: attemptFailures,
                             session: session)
                     }
-                    // Inbound decrypt: no session decrypted — discard mutations and abort.
-                    try await restoreSessionIdentityData(
-                        preferredSessionIdentity,
-                        data: preferredSessionIdentityDataBeforeAttempt,
-                        session: session,
-                        reason: "active and archived inbound decrypt attempts failed")
-                    audit(.recovery, "pqs.recovery.laneRolledBack reason=active and archived inbound decrypt attempts failed peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString) attempts=[\(attemptFailures.map { "\($0.label):\($0.error)" }.joined(separator: "; "))]")
+                    // The pass cannot learn again what active-first learned (the ensured
+                    // blank left with that job), so its verdicts join the pass's. A lane
+                    // tried in both passes speaks once, with the newer verdict.
+                    if let carriedFailures {
+                        let retriedLanes = Set(attemptFailures.map(\.laneId))
+                        attemptFailures += carriedFailures.filter { !retriedLanes.contains($0.laneId) }
+                    }
+                    // Inbound decrypt: no session decrypted. Every failed lane was
+                    // already rolled back by `attemptInboundDecrypt`; nothing else was mutated.
+                    recordInboundLaneSelectionStats(laneStats)
+                    let headerAudit = RatchetHeaderAudit(inboundHeader)
+                    let deviceKeys = await session.sessionContext?.sessionUser.deviceKeys
+                    audit(.recovery, "pqs.recovery.laneRolledBack reason=active and archived inbound decrypt attempts failed peer=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString) \(headerAudit.inboundFields) \(deviceKeys.map { headerAudit.heldFields(deviceKeys: $0, rows: peerLanes.map(\.props) + [preferredLane.props]) } ?? "otkHeld=unknown mlkemHeld=unknown") attempts=[\(attemptFailures.map { "\($0.label):\($0.error)" }.joined(separator: "; "))] negativeCacheSkips=\(laneStats.negativeCacheSkips)")
+                    // The queued pass owns this frame's outcome; see `InboundDecryptDeferral`.
+                    if archivePassQueued {
+                        throw InboundDecryptDeferral.archivePassQueued
+                    }
                     // Do NOT write the failed try-first id into the preference map here.
                     // Dogfood 2026-07-25: that armed preferredFailedInTryAll on every
-                    // poison redelivery → demoteProveFailedActive walked unique session
+                    // poison redelivery, and the demote it drove walked unique session
                     // ids (nudge primary: 92 demotes / 4k blankForHeader skips against
-                    // linked). Preference stays success-only; demote remains rearm-gated.
-                    throw InboundRecoveryStormPolicy.terminalTryAllError(
-                        preferred: preferredError,
-                        alternates: attemptFailures.dropFirst().map(\.error))
+                    // linked). Preference stays success-only.
+                    decryptFailedTerminally = true
+                    throw InboundRecoveryStormPolicy.terminalTryAllError(attempts: attemptFailures)
                 }
                 if shouldMarkArchivePassExhausted {
                     markArchivedInboundFallbackExhausted(
                         sharedId: inboundTask.sharedMessageId,
                         sender: inboundTask.senderSecretName,
                         deviceId: inboundTask.senderDeviceId,
-                        fingerprint: PQSSession.nackFrameFingerprint(for: inboundTask))
+                        fingerprint: frameFingerprint)
                 }
                 decryptedData = data
             }
+            // The winning lane's ratchet advanced: its recorded rejections are stale.
+            inboundNegativeDecryptCache.invalidate(laneId: decryptionSessionIdentity.id)
+            laneStats.winningLaneId = decryptionSessionIdentity.id
+            recordInboundLaneSelectionStats(laneStats)
 
             // Strict mode clears the state copy of the OTK after authenticated
             // decrypt, but DRK 4.0.0 lanes embed and re-use that key in every
@@ -412,16 +373,20 @@ extension MessagePipeline {
                 throw PQSError.sessionDecryptionError
             }
 
+            // A copy of content this device holds has done its work on the ratchet. The
+            // host saw the message when it landed, so it must not run a second time.
+            let contentHeld = try await holdsInboundContent(inboundTask, session: session)
             var canSaveMessage = true
             
-            if let sessionDelegate = await session.sessionDelegate {
+            if !contentHeld, let sessionDelegate = await session.sessionDelegate {
                 canSaveMessage = await sessionDelegate.processMessage(
                     decodedMessage,
                     senderSecretName: inboundTask.senderSecretName,
                     senderDeviceId: inboundTask.senderDeviceId)
             }
 
-            if let transportInfo = decodedMessage.transportInfo,
+            if !contentHeld,
+               let transportInfo = decodedMessage.transportInfo,
                let event = try? BinaryDecoder().decode(TransportEvent.self, from: transportInfo) {
                 var processedReestablishment: SessionReestablishmentEnvelope?
                 do {
@@ -442,7 +407,8 @@ extension MessagePipeline {
                                 inboundTask: inboundTask,
                                 session: session,
                                 headerOneTimeKeyId: verificationResult.ratchetMessage.header.oneTimeKeyId,
-                                headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId)
+                                headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId,
+                                headerEpochDigest: verificationResult.ratchetMessage.header.ratchetEpochDigest)
                             return
                         }
 
@@ -452,7 +418,8 @@ extension MessagePipeline {
                         // an offline mailbox before any expensive work or delegate dispatch.
                         let dedupDecision = await session.recordReceivedSessionReestablishment(
                             envelope: envelope,
-                            senderDeviceId: inboundTask.senderDeviceId)
+                            senderDeviceId: inboundTask.senderDeviceId,
+                            senderSecretName: inboundTask.senderSecretName)
 
                         switch dedupDecision {
                         case .skipDuplicate:
@@ -465,7 +432,8 @@ extension MessagePipeline {
                                 inboundTask: inboundTask,
                                 session: session,
                                 headerOneTimeKeyId: verificationResult.ratchetMessage.header.oneTimeKeyId,
-                                headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId)
+                                headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId,
+                                headerEpochDigest: verificationResult.ratchetMessage.header.ratchetEpochDigest)
                             return
                         case .skipStale:
                             logger.log(
@@ -477,7 +445,8 @@ extension MessagePipeline {
                                 inboundTask: inboundTask,
                                 session: session,
                                 headerOneTimeKeyId: verificationResult.ratchetMessage.header.oneTimeKeyId,
-                                headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId)
+                                headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId,
+                                headerEpochDigest: verificationResult.ratchetMessage.header.ratchetEpochDigest)
                             return
                         case .process:
                             processedReestablishment = envelope
@@ -498,6 +467,13 @@ extension MessagePipeline {
                             shouldSendRefreshResponse = kind == .peerRefresh && !envelope.isResponse
                             break
                         case .rotateCurrentDevice:
+                            // One sibling must not be able to churn our keys (and every
+                            // contact's lanes) on every frame: honor one repair per
+                            // sibling per cooldown window.
+                            guard await session.shouldHonorLinkedDeviceRepair(from: inboundTask.senderDeviceId) else {
+                                logger.log(level: .info, message: "Linked-device repair from \(inboundTask.senderDeviceId) coalesced (cooldown)")
+                                break
+                            }
                             // Sync local activeUserConfiguration before checking signing-key
                             // agreement; the post-disposition refresh below cannot cover this
                             // because the check needs to run on fresh state.
@@ -544,7 +520,8 @@ extension MessagePipeline {
                                         inboundTask: inboundTask,
                                         session: session,
                                         headerOneTimeKeyId: verificationResult.ratchetMessage.header.oneTimeKeyId,
-                                        headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId)
+                                        headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId,
+                                        headerEpochDigest: verificationResult.ratchetMessage.header.ratchetEpochDigest)
                                     return
                                 }
                                 // Keep the proven lane after a correlated peerRefresh
@@ -586,7 +563,8 @@ extension MessagePipeline {
                                 } catch {
                                     await session.forgetReceivedSessionReestablishment(
                                         envelope: envelope,
-                                        senderDeviceId: inboundTask.senderDeviceId)
+                                        senderDeviceId: inboundTask.senderDeviceId,
+                                        senderSecretName: inboundTask.senderSecretName)
                                     logger.log(level: .warning, message: "Failed to emit peerRefresh response: \(error)")
                                 }
                             }
@@ -608,7 +586,8 @@ extension MessagePipeline {
                                 inboundTask: inboundTask,
                                 session: session,
                                 headerOneTimeKeyId: verificationResult.ratchetMessage.header.oneTimeKeyId,
-                                headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId)
+                                headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId,
+                                headerEpochDigest: verificationResult.ratchetMessage.header.ratchetEpochDigest)
                             return
                         }
                         try await session.installLinkedDeviceReprovisioningBundle(bundle)
@@ -620,13 +599,28 @@ extension MessagePipeline {
                         }
                         
                     case .synchronizeOneTimeKeys(let info):
-                        try await removeKeys(
+                        // The payload ids are peer-supplied. Only the one-time keys
+                        // the verified ratchet header actually cites are retired, and
+                        // only their published halves: the private halves stay until
+                        // deferred consumption confirms the reverse handshake.
+                        try await retireCitedOneTimeKeys(
                             session: session,
-                            x25519Id: info.recipientX25519Id,
-                            mlKEMId: info.recipientMLKEMId)
+                            headerOneTimeKeyId: verificationResult.ratchetMessage.header.oneTimeKeyId,
+                            headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId,
+                            claimed: info,
+                            senderSecretName: inboundTask.senderSecretName,
+                            senderDeviceId: inboundTask.senderDeviceId)
                         canSaveMessage = false
                     case .refreshOneTimeKeys:
                         canSaveMessage = false
+                        // Any contact can ask; a flood must not cost a keygen + upload
+                        // per frame. Within the cooldown the pool is still fresh from the
+                        // previous replenish, so just acknowledge.
+                        guard await session.shouldHonorInboundOneTimeKeyRefresh(from: inboundTask.senderSecretName) else {
+                            logger.log(level: .info, message: "refreshOneTimeKeys from \(inboundTask.senderSecretName) coalesced (cooldown); acknowledging")
+                            try await session.ackPublishedOneTimeKeysReplenished(to: inboundTask.senderSecretName)
+                            break
+                        }
                         logger.log(
                             level: .info,
                             message: "Received refreshOneTimeKeys from \(inboundTask.senderSecretName); replenishing local published OTK batch")
@@ -652,7 +646,8 @@ extension MessagePipeline {
                     if let processedReestablishment {
                         await session.forgetReceivedSessionReestablishment(
                             envelope: processedReestablishment,
-                            senderDeviceId: inboundTask.senderDeviceId)
+                            senderDeviceId: inboundTask.senderDeviceId,
+                            senderSecretName: inboundTask.senderSecretName)
                     }
                     logger.log(level: .error, message: "Error handling transport event from \(inboundTask.senderSecretName): \(error)")
                     throw error
@@ -661,18 +656,30 @@ extension MessagePipeline {
 
             var didAcceptInbound = false
             if canSaveMessage {
-                /// Now we can handle the message
-                try await handleDecodedMessage(
-                    decodedMessage,
-                    inboundTask: inboundTask,
-                    session: session,
-                    sessionIdentity: decryptionSessionIdentity)
+                if contentHeld {
+                    audit(.recovery, "pqs.recovery.duplicateInboundPersistSkipped envelope=\(inboundTask.sharedMessageId) logical=\(inboundTask.resolvedLogicalSharedId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
+                } else {
+                    /// Now we can handle the message
+                    try await handleDecodedMessage(
+                        decodedMessage,
+                        inboundTask: inboundTask,
+                        session: session,
+                        sessionIdentity: decryptionSessionIdentity)
+                }
+                // A held copy can be stale: the row that opened it may be one the sender
+                // has left, so it takes no lane back. A state-less row is different, the
+                // frame just bootstrapped it and the sender is on that lane.
+                let bootstrappedLane = !(peerLanes + [preferredLane]).contains {
+                    $0.identity.id == decryptionSessionIdentity.id && $0.hasRatchetState
+                }
                 decryptionSessionIdentity = try await finalizeAcceptedInbound(
                     decryptionSessionIdentity,
                     inboundTask: inboundTask,
                     session: session,
                     headerOneTimeKeyId: verificationResult.ratchetMessage.header.oneTimeKeyId,
                     headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId,
+                    headerEpochDigest: verificationResult.ratchetMessage.header.ratchetEpochDigest,
+                    activateLane: !contentHeld || bootstrappedLane,
                     acknowledgeTransport: false)
                 didAcceptInbound = true
             } else if await shouldAcceptWithoutChatRow(decodedMessage, session: session) {
@@ -685,12 +692,13 @@ extension MessagePipeline {
                     session: session,
                     headerOneTimeKeyId: verificationResult.ratchetMessage.header.oneTimeKeyId,
                     headerMLKEMOneTimeKeyId: verificationResult.ratchetMessage.header.mlKEMOneTimeKeyId,
+                    headerEpochDigest: verificationResult.ratchetMessage.header.ratchetEpochDigest,
                     acknowledgeTransport: false)
                 didAcceptInbound = true
                 // Persist branch settles pending resend under `if canSaveMessage`
                 // below. Non-persist accepts must clear this frame's own NACK too,
                 // or later drains re-NACK an already-accepted envelope until
-                // `resendSubmissionCap`. Match by logical id as well: a sender
+                // the resend cap. Match by logical id as well: a sender
                 // resend of a failed control frame arrives under a new envelope id.
                 await session.settlePendingResendsForAcceptedInbound(
                     sender: inboundTask.senderSecretName,
@@ -816,6 +824,25 @@ extension MessagePipeline {
                 await session.invalidateSessionIdentityCache(
                     secretName: inboundTask.senderSecretName)
             }
+            // No lane opens this copy, but the content is here, so the sender owes
+            // nothing: every NACK still pending for it is answered, whichever envelope
+            // carried this copy. A sender resend arrives under a new envelope id, and a
+            // host re-arm is keyed by the chat row's logical id. Left pending, the id was
+            // re-NACKed at every drain boundary until the cap wrote it off and told the
+            // author "failed" (dogfood 2026-10-28, C653BE44 on the master). Only a
+            // terminal decrypt failure lands here: a queued pass still owns the frame,
+            // and a failure after a decrypt must stay retryable.
+            if decryptFailedTerminally, (try? await holdsInboundContent(inboundTask, session: session)) == true {
+                audit(.recovery, "pqs.recovery.redeliveryDropped reason=alreadyPersisted sharedId=\(inboundTask.sharedMessageId) logical=\(inboundTask.resolvedLogicalSharedId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
+                try await session.markEnvelopeAccepted(inboundTask)
+                await session.settlePendingResendsForAcceptedInbound(
+                    sender: inboundTask.senderSecretName,
+                    deviceId: inboundTask.senderDeviceId,
+                    envelopeMessageId: inboundTask.sharedMessageId,
+                    logicalSharedId: inboundTask.resolvedLogicalSharedId)
+                await acknowledgeAcceptedInbound(inboundTask, session: session)
+                return
+            }
 #if DEBUG
             logger.log(
                 level: .debug,
@@ -823,6 +850,25 @@ extension MessagePipeline {
 #endif
             throw error
         }
+    }
+
+    /// Whether this device already holds the content `inboundTask` carries: a chat row
+    /// for its logical id from this sender tuple that the host does not call a recovery
+    /// placeholder. It is asked after decrypt, never in place of it: the id is
+    /// unauthenticated wire metadata, and a frame dropped before the ratchet leaves a
+    /// header gap and throws away a resend opening a new lane. With no delegate the row
+    /// is not known to be content, so nothing is dropped on its account.
+    private func holdsInboundContent(
+        _ inboundTask: InboundTaskMessage,
+        session: PQSSession
+    ) async throws -> Bool {
+        guard let existing = try await session.cache?.fetchMessageIfExists(sharedId: inboundTask.resolvedLogicalSharedId),
+              let props = await existing.props(symmetricKey: try await session.getDatabaseSymmetricKey()),
+              props.senderSecretName == inboundTask.senderSecretName,
+              props.senderDeviceId == inboundTask.senderDeviceId
+        else { return false }
+        return await session.sessionDelegate?.isInboundRecoveryPlaceholder(
+            transportInfo: props.message.transportInfo) == false
     }
 
     /// True when decrypt succeeded but no chat row is expected — TransportEvent
@@ -850,18 +896,31 @@ extension MessagePipeline {
         session: PQSSession,
         headerOneTimeKeyId: UUID?,
         headerMLKEMOneTimeKeyId: UUID?,
+        headerEpochDigest: Data? = nil,
+        activateLane: Bool = true,
         acknowledgeTransport: Bool = true
     ) async throws -> SessionIdentity {
-        let activated = try await session.activateSessionIdentityAfterInboundDecrypt(
-            decryptionSessionIdentity)
+        // A frame from an epoch the row has since moved past is a late frame opened from the
+        // row's stash. It proves the row could open it, not that the peer sends on the row
+        // now, so it neither promotes the row nor makes it the outbound preference. Without
+        // this, frames a peer sent before our rotation steered our next send back onto the
+        // lane the peer had dropped.
+        var rowEpochDigest: Data?
+        if headerEpochDigest != nil, let cache = await session.cache,
+           let row = try await cache.fetchSessionIdentities().first(where: { $0.id == decryptionSessionIdentity.id }) {
+            rowEpochDigest = try await row.props(symmetricKey: session.getDatabaseSymmetricKey())?.ratchetEpochDigest
+        }
+        let frameOnRowEpoch = headerEpochDigest == nil || rowEpochDigest == nil || headerEpochDigest == rowEpochDigest
+        if !frameOnRowEpoch {
+            audit(.recovery, "pqs.recovery.laneNotProvenByEarlierEpochFrame sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId) sessionId=\(decryptionSessionIdentity.id)")
+        }
+        let activated = activateLane && frameOnRowEpoch
+            ? try await session.activateSessionIdentityAfterInboundDecrypt(decryptionSessionIdentity)
+            : decryptionSessionIdentity
         // Do not publish preference / clear recovery state until the durable
         // accepted ledger write succeeds. The outer catch restores identity
         // inventory if persistence fails.
-        try await session.markEnvelopeAccepted(
-            senderSecretName: inboundTask.senderSecretName,
-            senderDeviceId: inboundTask.senderDeviceId,
-            envelopeMessageId: inboundTask.sharedMessageId,
-            logicalSharedId: inboundTask.resolvedLogicalSharedId)
+        try await session.markEnvelopeAccepted(inboundTask)
         // Deferred OTK consumption is driven only by committed frames, so a
         // rolled-back decrypt can neither record nor confirm a consumption.
         await noteAcceptedInboundForDeferredOneTimeKeyConsumption(
@@ -869,11 +928,17 @@ extension MessagePipeline {
             headerOneTimeKeyId: headerOneTimeKeyId,
             headerMLKEMOneTimeKeyId: headerMLKEMOneTimeKeyId,
             session: session)
-        preferredSessionIdentityIdByPeerDevice[
-            peerDeviceIdentityPreferenceKey(
-                secretName: inboundTask.senderSecretName,
-                deviceId: inboundTask.senderDeviceId)
-        ] = activated.id
+        // Only an active lane may become the outbound preference; a decrypt-only
+        // archive (promotion refused) must not capture general outbound.
+        let activatedIsActive = try await activated.props(symmetricKey: session.getDatabaseSymmetricKey())
+            .map { !$0.deviceName.hasPrefix(PQSSessionConstants.inactiveSessionDeviceNamePrefix) } ?? false
+        if activatedIsActive, frameOnRowEpoch {
+            preferredSessionIdentityIdByPeerDevice[
+                peerDeviceIdentityPreferenceKey(
+                    secretName: inboundTask.senderSecretName,
+                    deviceId: inboundTask.senderDeviceId)
+            ] = activated.id
+        }
         clearSurgicalControlEpisode(
             secretName: inboundTask.senderSecretName,
             deviceId: inboundTask.senderDeviceId)
@@ -929,79 +994,21 @@ extension MessagePipeline {
         session: PQSSession
     ) async {
         do {
-            guard var sessionContext = await session.sessionContext else { return }
-            var deviceKeys = sessionContext.sessionUser.deviceKeys
-            var mutated = false
-            var confirmed: [PendingOneTimeKeyConsumption] = []
-            // Only the X25519 `oneTimeKeyId` discriminates lanes here. In
-            // DRK 4.0.0 a live lane cites its bootstrap OTK id for its whole
-            // lifetime (the state OTK participates in every epoch re-key), so
-            // the deletion-confirming events are:
-            //   1. A committed frame on the same lane citing a *different* id —
-            //      the peer re-fetched our bundle and epoch re-keyed the lane,
-            //      so the superseded key can never be legitimately cited again.
-            //   2. A committed frame with no id — a lane established without an
-            //      OTK, and the forward-compatible trigger for a future DRK
-            //      that stops citing after the reverse handshake completes.
-            // `mlKEMOneTimeKeyId` mirrors non-optional lane state and is cited
-            // on every frame forever, so it never drives confirmation alone.
-            if let headerOneTimeKeyId {
-                let laneEntries = deviceKeys.removePendingOneTimeKeyConsumptions(for: laneId)
-                for entry in laneEntries {
-                    if entry.oneTimeKeyId == headerOneTimeKeyId {
-                        deviceKeys.recordPendingOneTimeKeyConsumption(entry)
-                    } else {
-                        confirmed.append(entry)
-                        mutated = true
-                    }
-                }
-                // Record only keys we can actually delete later. A bootstrap
-                // decrypted purely via archived-state fallback (pool already
-                // rotated) has nothing to defer.
-                let alreadyPending = (deviceKeys.pendingOneTimeKeyConsumptions ?? []).contains {
-                    $0.sessionIdentityId == laneId && $0.oneTimeKeyId == headerOneTimeKeyId
-                }
-                if !alreadyPending,
-                   deviceKeys.oneTimePrivateKeys.contains(where: { $0.id == headerOneTimeKeyId }) {
-                    // The cited MLKEM id is consumable only while it is a pool key —
-                    // the final (last-resort) MLKEM key is never consumed.
-                    let pendingMLKEMId = headerMLKEMOneTimeKeyId.flatMap { id in
-                        deviceKeys.mlKEMOneTimePrivateKeys.contains(where: { $0.id == id }) ? id : nil
-                    }
-                    deviceKeys.recordPendingOneTimeKeyConsumption(PendingOneTimeKeyConsumption(
-                        sessionIdentityId: laneId,
-                        oneTimeKeyId: headerOneTimeKeyId,
-                        mlKEMOneTimeKeyId: pendingMLKEMId))
-                    mutated = true
-                    audit(.recovery, "pqs.otk.consumptionPending lane=\(laneId.uuidString) otkId=\(headerOneTimeKeyId.uuidString) mlkemId=\(pendingMLKEMId?.uuidString ?? "nil")")
-                }
-            } else {
-                confirmed = deviceKeys.removePendingOneTimeKeyConsumptions(for: laneId)
-                mutated = !confirmed.isEmpty
+            // The ledger rules live in `DeviceKeys.applyCommittedInboundFrame`;
+            // they run inside the exclusive session-context commit so a
+            // concurrent one-time-key batch commit is never rolled back.
+            guard let outcome = try await session.commitDeferredOneTimeKeyConsumption(
+                laneId: laneId,
+                headerOneTimeKeyId: headerOneTimeKeyId,
+                headerMLKEMOneTimeKeyId: headerMLKEMOneTimeKeyId)
+            else { return }
+            if let recorded = outcome.recordedPending {
+                audit(.recovery, "pqs.otk.consumptionPending lane=\(laneId.uuidString) otkId=\(recorded.oneTimeKeyId?.uuidString ?? "nil") mlkemId=\(recorded.mlKEMOneTimeKeyId?.uuidString ?? "nil")")
             }
-
-            for entry in confirmed {
-                if let otkId = entry.oneTimeKeyId,
-                   !deviceKeys.isOneTimeKeyStillPending(otkId) {
-                    deviceKeys.oneTimePrivateKeys.removeAll { $0.id == otkId }
-                }
-                if let kemId = entry.mlKEMOneTimeKeyId,
-                   !deviceKeys.isMLKEMOneTimeKeyStillPending(kemId) {
-                    deviceKeys.mlKEMOneTimePrivateKeys.removeAll { $0.id == kemId }
-                }
+            for entry in outcome.confirmed {
                 let trigger = headerOneTimeKeyId == nil ? "reverseHandshake" : "laneRekey"
                 audit(.recovery, "pqs.otk.consumedAfterConfirmation trigger=\(trigger) lane=\(laneId.uuidString) otkId=\(entry.oneTimeKeyId?.uuidString ?? "nil") mlkemId=\(entry.mlKEMOneTimeKeyId?.uuidString ?? "nil")")
             }
-
-            guard mutated else { return }
-            sessionContext.sessionUser.deviceKeys = deviceKeys
-            sessionContext.updateSessionUser(sessionContext.sessionUser)
-            await session.setSessionContext(sessionContext)
-            let encodedData = try BinaryEncoder().encode(sessionContext)
-            guard let encryptedConfig = try await crypto.encrypt(data: encodedData, symmetricKey: session.getAppSymmetricKey()) else {
-                throw PQSError.sessionEncryptionError
-            }
-            try await session.cache?.updateLocalSessionContext(encryptedConfig)
         } catch {
             logger.log(
                 level: .error,
@@ -1023,11 +1030,17 @@ extension MessagePipeline {
     /// Enqueues a `.background` re-process of `inboundTask` that includes archived
     /// SessionIdentity rows. Pass ownership is tokenized by
     /// `(sender, device, envelope, fingerprint)` so a fresh orphan fingerprint
-    /// cannot consume an older archive-only pass (T17).
+    /// cannot consume an older archive-only pass (T17). The token carries `failures`,
+    /// this pass's verdicts, to the pass that decides the frame's class.
+    ///
+    /// - Returns: `true` when this call queued the pass, which then owns this
+    ///   ciphertext's outcome. `false` when the pass already ran for this token or
+    ///   the enqueue failed; the caller's failure then stands as the frame's outcome.
     private func deferArchivedInboundFallback(
         inboundTask: InboundTaskMessage,
+        failures: [InboundAttemptFailure],
         session: PQSSession
-    ) async {
+    ) async -> Bool {
         let sharedId = inboundTask.sharedMessageId
         let currentFingerprint = PQSSession.nackFrameFingerprint(for: inboundTask)
         let token = ArchivedInboundFallbackToken(
@@ -1037,14 +1050,11 @@ extension MessagePipeline {
             fingerprint: currentFingerprint)
         guard InboundRecoveryStormPolicy.shouldDeferArchivedFallback(
             token: token,
-            exhausted: archivedInboundFallbackExhausted,
-            pendingPass: archivedInboundFallbackPasses
+            exhausted: archivedInboundFallbackExhausted
         ) else {
-            return
+            return false
         }
-        guard archivedInboundFallbackPasses.insert(token.storageKey).inserted else {
-            return
-        }
+        archivedInboundFallbackPasses[token.storageKey] = failures
         audit(.recovery, "pqs.recovery.deferArchivedInboundFallback sharedId=\(sharedId) token=\(token.storageKey.prefix(64)) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
         do {
             try await enqueue(
@@ -1052,11 +1062,13 @@ extension MessagePipeline {
                     task: .streamMessage(inboundTask),
                     priority: .background),
                 session: session)
+            return true
         } catch {
-            archivedInboundFallbackPasses.remove(token.storageKey)
+            archivedInboundFallbackPasses.removeValue(forKey: token.storageKey)
             logger.log(
                 level: .warning,
                 message: "pqs.recovery.deferArchivedInboundFallbackFailed sharedId=\(sharedId) error=\(error)")
+            return false
         }
     }
 
@@ -1075,7 +1087,6 @@ extension MessagePipeline {
             current: archivedInboundFallbackExhausted,
             token: token)
         archivedInboundFallbackExhaustedPeerKey[token.storageKey] = token.peerKey
-        archivedInboundFallbackPasses.remove(token.storageKey)
     }
 
     func clearArchivedInboundFallbackExhausted(sender: String, deviceId: UUID) {
@@ -1085,6 +1096,129 @@ extension MessagePipeline {
         for key in keys {
             archivedInboundFallbackExhausted.remove(key)
             archivedInboundFallbackExhaustedPeerKey.removeValue(forKey: key)
+        }
+    }
+
+    /// Appends per-frame lane-selection accounting (DEBUG test seam, bounded).
+    func recordInboundLaneSelectionStats(_ stats: InboundLaneSelectionStats) {
+#if DEBUG
+        inboundLaneSelectionStatsLog.append(stats)
+        if inboundLaneSelectionStatsLog.count > 256 {
+            inboundLaneSelectionStatsLog.removeFirst(inboundLaneSelectionStatsLog.count - 256)
+        }
+#endif
+    }
+
+    /// The one attempt path for every inbound candidate. A lane that already
+    /// rejected this ciphertext under the same ratchet state is skipped with its
+    /// recorded failure; a fresh failure is recorded and rolled back only if the
+    /// attempt changed the row (the ratchet manager's lane is always evicted).
+    /// A frame a state-less row decrypts is authentic under keys derived from the
+    /// frame's own header and this device's keys, so with no row holding the
+    /// frame's epoch it becomes the lane whatever the frame's position in the
+    /// sender's chain, with the skipped keys stashed for the frames before it.
+    /// Refusing it past the first frame kept authenticated content from the user
+    /// and NACKed a lane that worked (dogfood 2026-10-28: 105 refusals across three
+    /// devices, a channel message held 59 minutes). With a holder it must also
+    /// pass `InboundLaneSelectionPolicy.blankMayBecomeLane`; refused, it rolls back
+    /// to blank and the frame takes the resend path as `decryptionFailed`.
+    private func attemptInboundDecrypt(
+        _ lane: InboundLane,
+        kind: String,
+        frame: VerificationResult,
+        fingerprint: Data,
+        frameEpochHolders: [InboundLane],
+        session: PQSSession,
+        stats: inout InboundLaneSelectionStats,
+        failures: inout [InboundAttemptFailure]
+    ) async -> Data? {
+        let laneId = lane.identity.id
+        let dataBeforeAttempt = lane.identity.data
+        let stateToken = lane.ratchetStateToken
+        let label = "\(kind):\(laneId.uuidString.prefix(8))"
+        let failure = { (error: Error) in
+            InboundAttemptFailure(
+                laneId: laneId,
+                label: label,
+                error: error,
+                stateLess: !lane.hasRatchetState,
+                holdsFrameEpoch: lane.holdsFrameEpoch,
+                isPreferred: laneId == frame.sessionIdentity.id)
+        }
+        if let cached = inboundNegativeDecryptCache.cachedFailure(
+            laneId: laneId, fingerprint: fingerprint, laneState: stateToken)
+        {
+            failures.append(failure(cached))
+            stats.attempts.append(.init(laneId: laneId, kind: kind, outcome: .skippedNegativeCache, failure: "\(cached)"))
+            return nil
+        }
+        do {
+            try await initializeRecipient(
+                sessionIdentity: lane.identity,
+                props: lane.props,
+                session: session,
+                ratchetMessage: frame.ratchetMessage)
+            let data = try await ratchetManager.decrypt(frame.ratchetMessage, sessionId: laneId)
+            if !lane.hasRatchetState {
+                let status = try await ratchetManager.sessionStatus(sessionId: laneId)
+                guard InboundLaneSelectionPolicy.blankMayBecomeLane(
+                    receivedMessagesCount: status.receivedMessagesCount,
+                    remoteRatchetPublicKey: status.remoteRatchetPublicKey,
+                    holders: frameEpochHolders.map { holder in
+                        // Every failed attempt lands in the cache, whichever pass made it.
+                        (rejectedFrame: inboundNegativeDecryptCache.cachedFailure(
+                            laneId: holder.identity.id, fingerprint: fingerprint, laneState: holder.ratchetStateToken) != nil,
+                         receivedMessagesCount: holder.props.ratchetReceivedMessagesCount,
+                         remoteRatchetPublicKey: holder.props.ratchetRemotePublicKey)
+                    })
+                else {
+                    audit(.recovery, "pqs.recovery.blankBootstrapRefused reason=replayOfConsumedFrame messageNumber=\(status.receivedMessagesCount - 1) lane=\(laneId.uuidString) kind=\(kind)")
+                    throw RatchetError.decryptionFailed
+                }
+            }
+            stats.attempts.append(.init(laneId: laneId, kind: kind, outcome: .decrypted))
+            return data
+        } catch {
+            failures.append(failure(error))
+            stats.attempts.append(.init(laneId: laneId, kind: kind, outcome: .failed, failure: "\(PQSAuditRedaction.describe(error))"))
+            inboundNegativeDecryptCache.recordFailure(
+                laneId: laneId, fingerprint: fingerprint, laneState: stateToken, error: error)
+            if await rollBackFailedAttempt(
+                lane.identity,
+                dataBeforeAttempt: dataBeforeAttempt,
+                session: session,
+                reason: "inbound \(kind) decrypt attempt failed")
+            {
+                stats.restoreStoreWrites += 1
+            } else {
+                stats.restoresSkippedUnchanged += 1
+            }
+            return nil
+        }
+    }
+
+    /// Rolls back a failed decrypt attempt. The ratchet manager's in-memory lane is
+    /// always evicted; the row is written back only when the attempt changed its
+    /// bytes. Returns whether a store write ran. Store errors are logged, as the
+    /// fallback loop always treated them.
+    func rollBackFailedAttempt(
+        _ identity: SessionIdentity,
+        dataBeforeAttempt: Data,
+        session: PQSSession,
+        reason: String
+    ) async -> Bool {
+        guard InboundLaneSelectionPolicy.shouldRestoreIdentityData(
+            before: dataBeforeAttempt, after: identity.data)
+        else {
+            await ratchetManager.discardCachedLane(identity.id)
+            return false
+        }
+        do {
+            try await restoreSessionIdentityData(identity, data: dataBeforeAttempt, session: session, reason: reason)
+            return true
+        } catch {
+            logger.log(level: .warning, message: "Failed restoring SessionIdentity after \(reason): \(error)")
+            return true
         }
     }
 
@@ -1146,6 +1280,7 @@ extension MessagePipeline {
     ///           cryptographic errors, or invalid state.
     private func initializeRecipient(
         sessionIdentity: SessionIdentity,
+        props frameProps: SessionIdentity.UnwrappedProps? = nil,
         session: PQSSession,
         ratchetMessage: RatchetMessage
     ) async throws {
@@ -1158,7 +1293,12 @@ extension MessagePipeline {
         
         var localOneTimePrivateKey: X25519PrivateKey?
         var localMLKEMPrivateKey: MLKEMPrivateKey
-        guard let props = await sessionIdentity.props(symmetricKey: databaseSymmetricKey) else {
+        // Lane selection already decrypted this row's props for the frame.
+        var resolvedProps = frameProps
+        if resolvedProps == nil {
+            resolvedProps = await sessionIdentity.props(symmetricKey: databaseSymmetricKey)
+        }
+        guard let props = resolvedProps else {
             throw DoubleRatchetKit.CryptoError.propsError
         }
         
@@ -1170,6 +1310,12 @@ extension MessagePipeline {
                 localOneTimePrivateKey = privateOneTimeKey
             } else if let storedOTK = props.ratchetOneTimePrivateKey, storedOTK.id == oneTimeKeyId {
                 localOneTimePrivateKey = storedOTK
+            } else if props.hasRatchetState {
+                // Established lane citing an id this device no longer holds. Keep the
+                // lane's own copy (if any) untouched and let the ratchet decide: a
+                // chain frame decrypts without the private half, only a handshake or
+                // epoch re-key fails fast.
+                localOneTimePrivateKey = props.ratchetOneTimePrivateKey
             } else {
                 if shouldEmitKeyPayloadLogs {
                     logger.log(level: .debug, message: """
@@ -1342,48 +1488,51 @@ extension MessagePipeline {
             sender: inboundTask.senderSecretName,
             mySecretName: mySecretName)
 
-        // Duplicate-persist guard: the same logical message can decrypt twice
-        // (an orphan replay landing after the original, or a redelivery racing
-        // the ingress guard). One sharedId from one sender tuple is one chat
-        // row — persisting again would mint a second row with a fresh UUID and
-        // notify the host twice. The sender-tuple match keeps this from ever
-        // colliding with a *different* sender's frame or with our own outbound
-        // record for the same conversation.
-        // Recovery placeholders (waiting/failed) are replaced in place on heal.
+        // Held content stopped in `handleStreamMessage`, so a row here for this logical
+        // id and sender tuple is not known to be content: it is a recovery placeholder,
+        // or no delegate was there to say. One sharedId from one sender tuple is one chat
+        // row, so the frame replaces it in place on heal: inserting would mint a second
+        // row with a fresh UUID. The sender-tuple match keeps this from ever colliding
+        // with a *different* sender's frame or with our own outbound record for the same
+        // conversation.
+        var misfiledPlaceholder: EncryptedMessage?
         if let existing = try await cache.fetchMessageIfExists(
             sharedId: inboundTask.resolvedLogicalSharedId),
            let existingProps = await existing.props(symmetricKey: databaseSymmetricKey),
            existingProps.senderSecretName == inboundTask.senderSecretName,
            existingProps.senderDeviceId == inboundTask.senderDeviceId
         {
-            if Self.isReplaceableInboundRecoveryPlaceholder(existingProps) {
-                let target = try? await conversation(
-                    cache: cache,
-                    communicationType: conversationType,
-                    session: session)
-                if target?.id == existing.communicationId {
-                    var healedProps = existingProps
-                    healedProps.message = decodedMessage
-                    healedProps.deliveryState = .received
-                    let healed = try await existing.updateMessage(
-                        with: healedProps,
-                        symmetricKey: databaseSymmetricKey)
-                    try await cache.updateMessage(healed, symmetricKey: databaseSymmetricKey)
-                    audit(.recovery, "pqs.recovery.placeholderHealed envelope=\(inboundTask.sharedMessageId) logical=\(inboundTask.resolvedLogicalSharedId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
-                    await session.receiverDelegate?.createdMessage(healed)
-                    await sendAutomaticDeliveredReceiptIfNeeded(
-                        session: session,
-                        inboundTask: inboundTask,
-                        sharedId: healed.sharedId,
-                        conversationRecipient: decodedMessage.recipient)
-                    return
-                }
-                try await cache.deleteMessage(existing)
-                audit(.recovery, "pqs.recovery.placeholderRefiled envelope=\(inboundTask.sharedMessageId) logical=\(inboundTask.resolvedLogicalSharedId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
-            } else {
-                audit(.recovery, "pqs.recovery.duplicateInboundPersistSkipped envelope=\(inboundTask.sharedMessageId) logical=\(inboundTask.resolvedLogicalSharedId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
+            let target = try? await conversation(
+                cache: cache,
+                communicationType: conversationType,
+                session: session)
+            if target?.id == existing.communicationId {
+                var healedProps = existingProps
+                healedProps.message = decodedMessage
+                healedProps.deliveryState = .received
+                let healed = try await existing.updateMessage(
+                    with: healedProps,
+                    symmetricKey: databaseSymmetricKey)
+                try await cache.updateMessage(healed, symmetricKey: databaseSymmetricKey)
+                audit(.recovery, "pqs.recovery.placeholderHealed envelope=\(inboundTask.sharedMessageId) logical=\(inboundTask.resolvedLogicalSharedId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
+                await session.receiverDelegate?.createdMessage(healed)
+                await sendAutomaticDeliveredReceiptIfNeeded(
+                    session: session,
+                    inboundTask: inboundTask,
+                    sharedId: healed.sharedId,
+                    conversationRecipient: decodedMessage.recipient)
                 return
             }
+            misfiledPlaceholder = existing
+        }
+
+        // Content first: until it exists the placeholder is the only durable record of
+        // the message, and any exit below this point has to leave it in place.
+        func persist(_ messageModel: EncryptedMessage) async throws {
+            try await cache.createMessage(messageModel, symmetricKey: databaseSymmetricKey)
+            guard let misfiledPlaceholder else { return }
+            try await cache.deleteMessage(misfiledPlaceholder)
+            audit(.recovery, "pqs.recovery.placeholderRefiled envelope=\(inboundTask.sharedMessageId) logical=\(inboundTask.resolvedLogicalSharedId) sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString)")
         }
         
         switch decodedMessage.recipient {
@@ -1443,7 +1592,7 @@ extension MessagePipeline {
                 }
             }
             
-            try await cache.createMessage(messageModel, symmetricKey: databaseSymmetricKey)
+            try await persist(messageModel)
             logger.log(level: .info, message: "Inbound message persisted with sharedId=\(messageModel.sharedId), recipient=\(decodedMessage.recipient), flag=\(decodedMessage.transportInfo != nil ? "hasTransportInfo" : "noTransportInfo")")
             audit(.recv, "pqs.recv.persisted sharedId=\(messageModel.sharedId) sender=\(inboundTask.senderSecretName) senderDeviceId=\(inboundTask.senderDeviceId.uuidString) recipient=\(decodedMessage.recipient.auditRecipientTag) sessionIdentityId=\(sessionIdentity.id.uuidString)",
                 level: .info)
@@ -1513,7 +1662,7 @@ extension MessagePipeline {
                 await session.receiverDelegate?.updatedCommunication(communicationModel, members: [mySecretName])
             }
             
-            try await cache.createMessage(messageModel, symmetricKey: databaseSymmetricKey)
+            try await persist(messageModel)
             logger.log(level: .info, message: "Inbound message persisted with sharedId=\(messageModel.sharedId), recipient=\(decodedMessage.recipient), flag=\(decodedMessage.transportInfo != nil ? "hasTransportInfo" : "noTransportInfo")")
             audit(.recv, "pqs.recv.persisted sharedId=\(messageModel.sharedId) sender=\(inboundTask.senderSecretName) senderDeviceId=\(inboundTask.senderDeviceId.uuidString) recipient=\(decodedMessage.recipient.auditRecipientTag) sessionIdentityId=\(sessionIdentity.id.uuidString)",
                 level: .info)
@@ -1582,7 +1731,7 @@ extension MessagePipeline {
             if shouldUpdateCommunication {
                 try await cache.updateCommunication(communicationModel)
             }
-            try await cache.createMessage(messageModel, symmetricKey: databaseSymmetricKey)
+            try await persist(messageModel)
             if shouldUpdateCommunication,
                let members = await communicationModel.props(symmetricKey: databaseSymmetricKey)?.members {
                 await session.receiverDelegate?.updatedCommunication(communicationModel, members: members)
@@ -1607,19 +1756,6 @@ extension MessagePipeline {
     ) -> MessageRecipient {
         guard case .nickname(let peer) = recipient else { return recipient }
         return .nickname(sender == mySecretName ? peer : sender)
-    }
-
-    /// Host-inserted inbound recovery placeholders use `.waitingDelivery` / `.failed` until
-    /// an orphan resend decrypts into the same logical sharedId.
-    static func isReplaceableInboundRecoveryPlaceholder(
-        _ props: EncryptedMessage.UnwrappedProps
-    ) -> Bool {
-        switch props.deliveryState {
-        case .waitingDelivery, .failed:
-            return true
-        default:
-            return false
-        }
     }
 
     /// Verifies and decrypts an encrypted message received in an inbound task.
@@ -1675,8 +1811,15 @@ extension MessagePipeline {
             symmetricKey: databaseSymmetricKey,
             preferredDevice: preferredDevice)
         
-        if sessionIdentity == nil { // SessionIdentity shouldn't be nil, but in case refresh never occured force it.
-            identities = try await session.refreshIdentities(secretName: inboundTask.senderSecretName, forceRefresh: true)
+        if sessionIdentity == nil {
+            // No row for this device id. That is evidence the directory changed
+            // (a just-linked device), so the refresh must bypass any host lookup
+            // cache: the memo it writes decides whether a still-missing row is a
+            // retired install or a mint lag.
+            identities = try await session.refreshIdentities(
+                secretName: inboundTask.senderSecretName,
+                forceRefresh: true,
+                lookup: .bypassCache)
             sessionIdentity = await bestSessionIdentity(
                 secretName: inboundTask.senderSecretName,
                 deviceId: inboundTask.senderDeviceId,
@@ -1706,7 +1849,12 @@ extension MessagePipeline {
         if try signedMessage.verifySignature(using: currentKey) {
             return try decode(signedMessage)
         } else {
-            // Signature verification failed with current key, likely due to key rotation
+            // Signature verification failed with current key, likely due to key rotation.
+            // The refresh runs under the peer pin and is throttled: a stream of garbage
+            // signatures must not cost one directory lookup each.
+            guard await session.shouldForceIdentityRefresh(secretName: inboundTask.senderSecretName) else {
+                throw PQSError.invalidSignature
+            }
             let refreshedIdentities = try await session.refreshIdentities(secretName: inboundTask.senderSecretName, forceRefresh: true)
             
             // Find the refreshed identity with updated keys
@@ -1726,23 +1874,11 @@ extension MessagePipeline {
             let refreshedKey = try Curve25519.Signing.PublicKey(rawRepresentation: refreshedProps.signingPublicKey)
             
             guard try signedMessage.verifySignature(using: refreshedKey) else {
-                let archivedIdentities = try await session.fetchArchivedSessionIdentities(
-                    secretName: inboundTask.senderSecretName,
-                    deviceId: inboundTask.senderDeviceId)
-                for archived in archivedIdentities {
-                    guard let archivedProps = await archived.props(symmetricKey: databaseSymmetricKey) else {
-                        continue
-                    }
-                    guard let archivedKey = try? Curve25519.Signing.PublicKey(rawRepresentation: archivedProps.signingPublicKey) else {
-                        continue
-                    }
-                    if try signedMessage.verifySignature(using: archivedKey) {
-                        logger.log(
-                            level: .info,
-                            message: "Verified inbound message from archived SessionIdentity for \(inboundTask.senderSecretName) (\(inboundTask.senderDeviceId))")
-                        return try decode(signedMessage, identity: archived)
-                    }
-                }
+                // No archived-key fallback. A per-device signing key only changes on
+                // compromise rotation, so a frame that verifies under a retired key
+                // is exactly the frame that rotation exists to reject; accepting it
+                // (and promoting its lane) would hand outbound back to the old keys.
+                audit(.recovery, "pqs.inbound.signatureRejected sender=\(inboundTask.senderSecretName) deviceId=\(inboundTask.senderDeviceId.uuidString) reason=notCurrentDeviceKey")
                 throw PQSError.invalidSignature
             }
             

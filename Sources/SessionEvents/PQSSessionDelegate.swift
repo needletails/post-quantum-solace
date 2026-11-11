@@ -62,6 +62,13 @@ public protocol MessagingPolicy: Sendable {
         transportInfo: Data?
     ) -> Bool
 
+    /// Whether a `.nickname` send is also encrypted to the sender's other linked
+    /// devices. Defaults to `shouldPersist(transportInfo:)`; override to sync
+    /// non-persisted controls (edits, reactions) without storing them as chat rows.
+    func shouldSyncToSiblings(
+        transportInfo: Data?
+    ) -> Bool
+
     func retrieveUserInfo(
         _ transportInfo: Data?
     ) async -> (secretName: String, deviceId: String)?
@@ -91,6 +98,12 @@ public protocol MessagingPolicy: Sendable {
     func shouldSendAutomaticDeliveryReceipts() async -> Bool
 }
 
+public extension MessagingPolicy {
+    func shouldSyncToSiblings(transportInfo: Data?) -> Bool {
+        shouldPersist(transportInfo: transportInfo)
+    }
+}
+
 /// Recovery, compromise, and identity-trust callbacks. Hosts must implement these.
 public protocol RecoveryObserver: Sendable {
     func inboundRecoveryDeferred(
@@ -106,6 +119,7 @@ public protocol RecoveryObserver: Sendable {
         sharedMessageId: String
     ) async
 
+    /// Ends recovery if accepted
     func inboundCiphertextAccepted(sharedMessageId: String) async
 
     func inboundContentUnrecoverable(
@@ -113,6 +127,12 @@ public protocol RecoveryObserver: Sendable {
         senderDeviceId: UUID,
         sharedMessageId: String
     ) async
+
+    /// Whether `transportInfo` marks a chat row as the host's recovery placeholder, an
+    /// empty row standing in for a message that has not decrypted yet. PQS cannot read
+    /// the host's transport metadata, and `deliveryState` does not answer this: receipts
+    /// and read sweeps move a placeholder's state as well.
+    func isInboundRecoveryPlaceholder(transportInfo: Data?) -> Bool
 
     func outboundMessageUnrecoverable(sharedMessageId: String, reason: String) async
 
@@ -132,4 +152,15 @@ public protocol RecoveryObserver: Sendable {
     func shouldSuppressInboundRecoveryFromSender(_ senderSecretName: String) async -> Bool
 
     func preferredOnlinePeerDeviceId(for secretName: String) async -> UUID?
+
+    /// The directory reports a per-device signing key for this master device that
+    /// differs from the one it holds, and no rotation of ours is pending persistence.
+    /// PQS no longer rotates the account key on its own in this state (a directory
+    /// could otherwise force identity-change prompts on every contact at will); the
+    /// host decides whether to call `rotateKeysOnPotentialCompromise()`.
+    func accountSigningKeyMismatchRequiresAttention() async
+}
+
+public extension RecoveryObserver {
+    func accountSigningKeyMismatchRequiresAttention() async {}
 }

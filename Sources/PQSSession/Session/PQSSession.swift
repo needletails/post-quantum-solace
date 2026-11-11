@@ -161,7 +161,10 @@ public actor PQSSession: SessionCacheSynchronizer {
     public init(_ ratchetConfiguration: RatchetConfiguration? = nil) {
         self.ratchetConfiguration = ratchetConfiguration
         self.auditSink = FilePQSAuditSink()
-        messagePipeline = MessagePipeline(logger: logger, ratchetConfiguration: ratchetConfiguration)
+        messagePipeline = MessagePipeline(
+            logger: logger,
+            ratchetConfiguration: ratchetConfiguration,
+            auditSink: auditSink)
     }
 
     /// Host construction path. Wires transport, store, and receiver before any session work.
@@ -171,7 +174,10 @@ public actor PQSSession: SessionCacheSynchronizer {
     ) async {
         self.ratchetConfiguration = ratchetConfiguration
         self.auditSink = configuration.auditSink
-        messagePipeline = MessagePipeline(logger: logger, ratchetConfiguration: ratchetConfiguration)
+        messagePipeline = MessagePipeline(
+            logger: logger,
+            ratchetConfiguration: ratchetConfiguration,
+            auditSink: auditSink)
         await setTransportDelegate(conformer: configuration.transport)
         await setDatabaseDelegate(conformer: configuration.store)
         setReceiverDelegate(conformer: configuration.observer)
@@ -184,6 +190,8 @@ public actor PQSSession: SessionCacheSynchronizer {
     // module can access them; they are not part of the public API.
     var _sessionContext: SessionContext?
     var _appPassword = ""
+    /// Memoized app key (see `PQSSession+AppKey.swift`).
+    var appSymmetricKeyCache: (password: Data, salt: Data, key: SymmetricKey)?
     /// See `withExclusiveSessionContextCommit`.
     var sessionContextCommitInProgress = false
     var sessionContextCommitWaiters: [CheckedContinuation<Void, Never>] = []
@@ -255,7 +263,6 @@ public actor PQSSession: SessionCacheSynchronizer {
             message: entry.pending.message,
             metadata: newMetadata,
             sessionIdentityId: entry.pending.sessionIdentityId,
-            needsRemoteDeletion: entry.pending.needsRemoteDeletion,
             x25519OneTimeKeyId: entry.pending.x25519OneTimeKeyId,
             mlKEMOneTimeKeyId: entry.pending.mlKEMOneTimeKeyId,
             createdAt: Date()
@@ -370,8 +377,7 @@ public actor PQSSession: SessionCacheSynchronizer {
             lifecyclePhase = .running
             let coordinator = SessionWorkCoordinator(
                 maxWorkers: PQSSessionConstants.sessionWorkMaxWorkers,
-                maxPending: PQSSessionConstants.sessionWorkMaxPending
-            )
+                maxPending: PQSSessionConstants.sessionWorkMaxPending)
             sessionWorkCoordinator = coordinator
             await coordinator.start()
         case .running, .shuttingDown, .shutDown:
@@ -397,7 +403,8 @@ public actor PQSSession: SessionCacheSynchronizer {
 
         let replacement = MessagePipeline(
             logger: logger,
-            ratchetConfiguration: ratchetConfiguration)
+            ratchetConfiguration: ratchetConfiguration,
+            auditSink: auditSink)
         await replacement.setDelegate(transportDelegate)
         messagePipeline = replacement
         sessionWorkCoordinator = nil
@@ -505,6 +512,13 @@ public actor PQSSession: SessionCacheSynchronizer {
     var peerInboundFriendshipConfirmedPeers = Set<String>()
     var lastPeerOneTimeRefreshRequestAt: [String: Date] = [:]
     let peerOneTimeRefreshRequestCooldown: TimeInterval = 15
+    /// Receiver-side cooldowns for peer-triggered work (see `+ControlEventCoalescing`).
+    var lastHonoredInboundOneTimeKeyRefreshAtByPeer: [String: Date] = [:]
+    var lastHonoredLinkedDeviceRepairAtBySibling: [UUID: Date] = [:]
+    /// Set while `rotateKeysOnPotentialCompromise` has published new keys but not
+    /// yet persisted them; only then may a server-reported signing-key mismatch be
+    /// healed by rotating again without user involvement.
+    var accountRotationPublishedPendingPersist = false
     struct PeerReplenishWaiterKey: Hashable, Sendable {
         let secretName: String
         let deviceId: UUID
@@ -516,19 +530,6 @@ public actor PQSSession: SessionCacheSynchronizer {
     var peerOneTimeReplenishAcknowledgedPeers = Set<String>()
     let peerOneTimeReplenishWaitTimeout: TimeInterval = 4
     var addingContactData: Data?
-    /// Last successful automatic key-rotation attempt by inbound peer key.
-    /// Key format: "<secretName>|<deviceUUID>".
-    var lastAutomaticRotationAtByPeer: [String: Date] = [:]
-    
-    /// Global timestamp for the last successful automatic key-rotation attempt.
-    /// Helps cap account-wide churn when many peers fail at once.
-    var lastAutomaticRotationAt: Date?
-    
-    /// Cooldown window for automatic rotation attempts per peer.
-    let automaticRotationPeerCooldown: TimeInterval = 60
-    
-    /// Cooldown window for automatic rotation attempts globally.
-    let automaticRotationGlobalCooldown: TimeInterval = 20
 
     enum ReconciliationFlow: String, Sendable {
         case inbound
@@ -689,6 +690,10 @@ public actor PQSSession: SessionCacheSynchronizer {
     /// (late orphan replay) still recovers normally — this ledger is only
     /// consulted on failure. Key format: "<sender>|<deviceUUID>|<sharedId>".
     var terminalInboundOutcomeAt: [String: Date] = [:]
+    /// Pending resends settled by an accepted replay, by inbound tuple. A sender's
+    /// "unavailable" answer that lands after the replay must not write the content
+    /// off (dogfood 2026-10-24: recovered messages shown as failed).
+    var settledInboundResendAt: [String: Date] = [:]
 
     struct PendingResendAfterReestablishment: Sendable, Equatable {
         let senderName: String
@@ -761,10 +766,59 @@ public actor PQSSession: SessionCacheSynchronizer {
     /// network configuration fetch on warm sends when local lanes already match.
     var lastVerifiedDeviceIdsBySecretName: [String: Set<UUID>] = [:]
 
+    /// Which directory lookup produced the memo entry for a secret name.
+    enum VerifiedDeviceIdsSource: Sendable, Equatable {
+        /// Answered by `findConfigurationBypassingCache`, or seeded as live.
+        case live
+        /// Answered by the host's normal `findConfiguration`, which may serve a
+        /// cached snapshot, or rehydrated from local lanes while offline.
+        case cachedOrUnknown
+    }
+
+    /// How a refresh should ask the directory for a configuration.
+    enum ConfigurationLookup: Sendable, Equatable {
+        case cached
+        case bypassCache
+    }
+
+    /// Source of the memo entry per secret name. A device missing from a memo
+    /// written from a possibly cached snapshot is a mint lag, not a retired install.
+    var lastVerifiedDeviceIdsSourceBySecretName: [String: VerifiedDeviceIdsSource] = [:]
+
+    /// When the memo entry was last written from a directory answer. Entries
+    /// rehydrated from local lanes while offline carry `.distantPast` so the first
+    /// online send consults the directory.
+    var lastVerifiedDeviceIdsRefreshedAtBySecretName: [String: Date] = [:]
+
+    /// Wall clock for time-based policy (memo TTL). Tests replace it instead of sleeping.
+    var now: @Sendable () -> Date = { Date() }
+
+    func setClock(_ clock: @escaping @Sendable () -> Date) {
+        now = clock
+    }
+
     /// Seeds the directory memo. Production writes it from identity refresh.
     /// Tests use this because the stored property cannot be mutated off the actor.
-    func setVerifiedDeviceIds(_ ids: Set<UUID>, for secretName: String) {
+    func setVerifiedDeviceIds(
+        _ ids: Set<UUID>,
+        for secretName: String,
+        source: VerifiedDeviceIdsSource = .live
+    ) {
         lastVerifiedDeviceIdsBySecretName[secretName] = ids
+        lastVerifiedDeviceIdsSourceBySecretName[secretName] = source
+        lastVerifiedDeviceIdsRefreshedAtBySecretName[secretName] = now()
+    }
+
+    /// Whether the warm memo for a peer is older than `verifiedDeviceMemoTTLSeconds`.
+    func verifiedDeviceMemoIsStale(for secretName: String) -> Bool {
+        guard let refreshedAt = lastVerifiedDeviceIdsRefreshedAtBySecretName[secretName] else {
+            return false
+        }
+        return now().timeIntervalSince(refreshedAt) > PQSSessionConstants.verifiedDeviceMemoTTLSeconds
+    }
+
+    func verifiedDeviceIdsSource(for secretName: String) -> VerifiedDeviceIdsSource {
+        lastVerifiedDeviceIdsSourceBySecretName[secretName] ?? .cachedOrUnknown
     }
 
     /// Accounts the transport definitively reported deleted (HTTP 404 / `userNotFound`).
@@ -829,11 +883,15 @@ public actor PQSSession: SessionCacheSynchronizer {
         case replacePublishedBatch
     }
     
+    /// Whether a device-key rotation is in flight. Session-scoped by nature: a
+    /// rotation republishes this device's keys for every peer and owns the flag
+    /// from start to finish. Per-lane key choice never reads it; a lane's keys
+    /// come from its own ratchet snapshot (see `loadKeys`).
     enum KeyLoadingState: Sendable {
-        case initial, rotating, complete
+        case rotating, complete
     }
     
-    var keyLoadingState: KeyLoadingState = .initial
+    var keyLoadingState: KeyLoadingState = .complete
     func setKeyLoadingState(_ newState: KeyLoadingState) {
         keyLoadingState = newState
     }
@@ -929,6 +987,51 @@ public actor PQSSession: SessionCacheSynchronizer {
         }
     }
 
+    /// Like `commitLiveSessionContextMutation`, but `mutate` reports whether it
+    /// changed anything; an unchanged context is neither re-installed nor
+    /// persisted. Inbound bookkeeping runs on every frame and must not rewrite
+    /// the encrypted blob when there is nothing to record.
+    ///
+    /// - Returns: The context after mutation when a change was committed, `nil`
+    ///   when no session is active or nothing changed.
+    func commitLiveSessionContextMutationIfChanged(
+        _ mutate: (inout SessionContext) throws -> Bool
+    ) async throws -> SessionContext? {
+        try await withExclusiveSessionContextCommit {
+            guard var context = _sessionContext else { return nil }
+            guard try mutate(&context) else { return nil }
+            _sessionContext = context
+            guard let cache else { return context }
+            let encodedData = try BinaryEncoder().encode(context)
+            let symmetricKey = try await getAppSymmetricKey()
+            guard let encryptedConfig = try crypto.encrypt(data: encodedData, symmetricKey: symmetricKey) else {
+                throw PQSError.sessionEncryptionError
+            }
+            try await cache.updateLocalSessionContext(encryptedConfig)
+            return context
+        }
+    }
+
+    /// Mutates the live session context and persists it under the session's
+    /// exclusive commit lock.
+    ///
+    /// Hosts that edit the context themselves (a re-signed device entry after a
+    /// child links, for example) must go through here rather than encrypting the
+    /// blob and writing it to the store directly: that write ran outside the lock
+    /// and could land a context that predates a commit the session made in the
+    /// meantime, losing it.
+    ///
+    /// - Parameter mutate: Edits the context in place; returns `true` when something
+    ///   changed. Returning `false` persists nothing.
+    /// - Returns: The committed context, or `nil` when no session is unlocked or
+    ///   `mutate` reported no change.
+    @discardableResult
+    public func commitSessionContextMutation(
+        _ mutate: @Sendable (inout SessionContext) throws -> Bool
+    ) async throws -> SessionContext? {
+        try await commitLiveSessionContextMutationIfChanged(mutate)
+    }
+
     /// Asynchronously retrieves the application password
     ///
     /// The application password is used to derive encryption keys for session data.
@@ -949,6 +1052,9 @@ public actor PQSSession: SessionCacheSynchronizer {
     /// Fingerprint of the inbound frame that last spent a transport-confirmed NACK
     /// for `(sender|device|sharedId)`. Same fingerprint → await sender; different → rearm.
     var lastNackFrameFingerprintByKey: [String: Data] = [:]
+
+    /// `(sender|device|logical id)` to the envelopes of that message that failed here.
+    var failedEnvelopesByMessageKey: [String: Set<String>] = [:]
 
 
     /// Sets the logger log level for both the session and task processor
@@ -1184,8 +1290,7 @@ public actor PQSSession: SessionCacheSynchronizer {
 
     // Synchronizes the local configuration with the provided data
     func synchronizeLocalConfiguration(_ data: Data) async throws {
-        let symmetricKey = try await getAppSymmetricKey()
-        guard let decryptedData = try crypto.decrypt(data: data, symmetricKey: symmetricKey) else { return }
+        let decryptedData = try await openSessionContextPlaintext(data)
         let context = try BinaryDecoder().decode(SessionContext.self, from: decryptedData)
         await setSessionContext(context)
     }
@@ -1195,15 +1300,35 @@ public actor PQSSession: SessionCacheSynchronizer {
     func setTransportDelegate(conformer: (any PQSNetworkHost)?) async {
         transportDelegate = conformer
         await messagePipeline.setDelegate(conformer)
+        // Envelopes whose accept deadline fired with no transport were parked; a transport
+        // gives them a window again.
+        if conformer != nil {
+            await messagePipeline.rearmAllServerAcceptDeadlines(session: self)
+        }
     }
 
     /// Sets the database delegate conforming to `PQSPersistenceHost`.
     /// - Parameter conformer: The conforming object to set as the identity store.
     func setDatabaseDelegate(conformer: (any PQSPersistenceHost)?) async {
-        if let conformer {
-            cache = SessionCache(store: conformer)
-            await cache?.setSynchronizer(self)
+        guard let conformer else { return }
+        // Re-attaching the store that already backs the live cache keeps that
+        // cache. Replacing it dropped the warm job and identity lists mid-send
+        // (`preparedCommitFailed error=jobNotFound`) and left two caches over one
+        // store free to diverge on ratchet state.
+        if let cache, await cache.isBacked(by: conformer) {
+            return
         }
+        cache = SessionCache(store: conformer)
+        await cache?.setSynchronizer(self)
+    }
+
+    /// Whether a persistence host is attached (a `SessionCache` exists).
+    public var isPersistenceHostAttached: Bool { cache != nil }
+
+    /// Test seam: identity of the live cache, so hosts can assert that
+    /// re-attaching their store did not replace it.
+    public var persistenceCacheIdentifier: ObjectIdentifier? {
+        cache.map { ObjectIdentifier($0) }
     }
 
     /// Attaches a persistence host so unlock and password checks can read salt and session context.

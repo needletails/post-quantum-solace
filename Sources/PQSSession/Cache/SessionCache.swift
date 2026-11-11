@@ -77,6 +77,12 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
         self.store = store
     }
 
+    /// Whether `store` is the very object this cache writes through. Value-type
+    /// stores never compare equal, so they are always treated as new.
+    func isBacked(by store: any PQSPersistenceHost) -> Bool {
+        (self.store as AnyObject) === (store as AnyObject)
+    }
+
     // MARK: - Synchronizer Management
 
     func setSynchronizer(_ synchronizer: SessionCacheSynchronizer?) {
@@ -125,13 +131,28 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
         }
     }
 
+    /// Re-reads the local session context from the store, replacing the warm copy.
+    /// For a store another process wrote (`PQSSession.refreshSessionCache`): the
+    /// warm copy is this process's past, not the store's present. Like
+    /// `fetchLocalSessionContext`, this installs nothing on the session; the
+    /// caller does, under its commit lock.
+    func reloadLocalSessionContext() async throws -> Data {
+        let data = try await store.fetchLocalSessionContext()
+        localDeviceConfiguration = data
+        return data
+    }
+
     /// Updates the local device configuration and refreshes the cache.
     /// - Parameter data: The new configuration data.
     /// - Throws: An error if the update fails.
     func updateLocalSessionContext(_ data: Data) async throws {
+        guard !data.isEmpty else {
+            throw CacheErrors.invalidData
+        }
+        // Durable write first, as one store-level replace. The warm copy and the
+        // live context must never claim a blob the store does not hold.
+        try await store.replaceLocalSessionContext(data)
         try await setLocalDeviceConfiguration(data)
-        try await store.deleteLocalSessionContext()
-        try await createLocalSessionContext(data)
     }
 
     /// Deletes the local device configuration and clears the cache.
@@ -195,6 +216,10 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
             sessionIdentities = identities // Update the cache
         }
         if let index = sessionIdentities.firstIndex(where: { $0.id == session.id }) {
+            // Watch: other calls on this actor can run during this await. A delete of an
+            // earlier row here (an inbound lane rollback while the host accepts a peer's
+            // new identity) leaves `index` one row off: it traps or overwrites the next
+            // row. Seen once in compromiseRotationWithCrossingTraffic, never on a device.
             try await store.updateSessionIdentity(session)
             sessionIdentities[index] = session
         } else {
@@ -263,18 +288,12 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
 
     /// Fetches a message by its shared message ID, returning `nil` when it does not exist.
     /// Recovery paths use this to probe for replayable messages without treating an
-    /// expected miss as a store failure.
+    /// expected miss as a store failure. It reads the store, not `messages`: the host and
+    /// the extension write rows directly, so the list can hold a row that is gone or stale.
     /// - Parameter sharedId: The shared message ID of the message to fetch.
     /// - Returns: The fetched message, or `nil` if no message exists for the shared ID.
     func fetchMessageIfExists(sharedId: String) async throws -> EncryptedMessage? {
-        if let message = messages.first(where: { $0.sharedId == sharedId }) {
-            return message
-        }
-        guard let message = try await store.fetchMessageIfExists(sharedId: sharedId) else {
-            return nil
-        }
-        messages.append(message) // Cache the fetched message
-        return message
+        try await store.fetchMessageIfExists(sharedId: sharedId)
     }
 
     /// Fetches a message using a custom predicate.
@@ -357,6 +376,17 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
             senderSecretName: senderSecretName,
             senderDeviceId: senderDeviceId,
             envelopeMessageId: envelopeMessageId)
+    }
+
+    func fetchAcceptedEnvelope(
+        senderSecretName: String,
+        senderDeviceId: UUID,
+        frameFingerprint: Data
+    ) async throws -> AcceptedEnvelopeRecord? {
+        try await store.fetchAcceptedEnvelope(
+            senderSecretName: senderSecretName,
+            senderDeviceId: senderDeviceId,
+            frameFingerprint: frameFingerprint)
     }
 
     func pruneAcceptedEnvelopes(olderThan: Date) async throws -> Int {
@@ -517,12 +547,30 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
     /// - Parameter job: The job to be updated.
     /// - Throws: An error if the update fails.
     func updateJob(_ job: JobModel) async throws {
-        if let index = jobs.firstIndex(where: { $0.id == job.id }) {
-            try await store.updateJob(job) // Persist the updated job in the store
-            jobs[index] = job // Publish only after persistence succeeds
-        } else {
-            throw CacheErrors.jobNotFound // Handle the case where the job is not found in the cache
+        guard let index = try await jobIndex(for: job) else {
+            throw CacheErrors.jobNotFound
         }
+        // Watch: same stale-index risk as updateSessionIdentity(_:) if a job is deleted meanwhile.
+        try await store.updateJob(job) // Persist the updated job in the store
+        jobs[index] = job // Publish only after persistence succeeds
+    }
+
+    /// Index of `job` in the warm list, consulting the store on a miss.
+    ///
+    /// The warm list is a cache, not the source of truth. A host that re-attaches
+    /// its store builds a fresh `SessionCache` whose list is empty while the row is
+    /// still on disk; deciding `jobNotFound` from memory alone rolled the ratchet
+    /// back and skipped the send (dogfood 2026-10-19..21, 2,910 occurrences).
+    /// Rows found on disk are merged in rather than replacing the list, so a
+    /// `createJob` that appended during the await is not lost.
+    private func jobIndex(for job: JobModel) async throws -> Int? {
+        if let index = jobs.firstIndex(where: { $0.id == job.id }) {
+            return index
+        }
+        for stored in try await store.fetchJobs() where !jobs.contains(where: { $0.id == stored.id }) {
+            jobs.append(stored)
+        }
+        return jobs.firstIndex(where: { $0.id == job.id })
     }
 
     /// Publishes the encrypted ratchet checkpoint and prepared transport payload
@@ -546,9 +594,11 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
         guard let identityIndex else {
             throw CacheErrors.sessionIdentityNotFound
         }
-        guard let jobIndex = jobs.firstIndex(where: { $0.id == job.id }) else {
+        // Same rule for the job row (see `jobIndex(for:)`).
+        guard let jobIndex = try await jobIndex(for: job) else {
             throw CacheErrors.jobNotFound
         }
+        // Watch: same stale-index risk as updateSessionIdentity(_:), for both indexes.
         try await store.updateSessionIdentity(
             sessionIdentity,
             andPreparedJob: job)

@@ -147,7 +147,7 @@ actor SessionTests {
             await self.session.setAppPassword("123")
             let passwordData = await self.session.appPassword.data(using: .utf8)!
             let saltData = try await store.fetchLocalDeviceSalt(keyData: passwordData)
-            let symmetricKey = await self.crypto.deriveStrictSymmetricKey(data: passwordData, salt: saltData)
+            let symmetricKey = await self.session.deriveAppSymmetricKey(passwordData: passwordData, salt: saltData)
 
             let data = try BinaryEncoder().encode(context)
             let encryptedData = try self.crypto.encrypt(data: data, symmetricKey: symmetricKey)
@@ -238,7 +238,7 @@ actor SessionTests {
         await session.setAppPassword("test")
         let passwordData = await session.appPassword.data(using: .utf8)!
         let saltData = try await store.fetchLocalDeviceSalt(keyData: passwordData)
-        let symmetricKey = await crypto.deriveStrictSymmetricKey(data: passwordData, salt: saltData)
+        let symmetricKey = await session.deriveAppSymmetricKey(passwordData: passwordData, salt: saltData)
         let encryptedData = try crypto.encrypt(data: try BinaryEncoder().encode(context), symmetricKey: symmetricKey)
         try await store.createLocalSessionContext(encryptedData!)
         await session.setDatabaseDelegate(conformer: store)
@@ -271,8 +271,7 @@ actor SessionTests {
     func refreshOneTimeKeys_createsKeys_whenBelowThreshold() async throws {
         await #expect(throws: Never.self, "One-time key refresh should complete without throwing any errors when keys are below threshold") {
             let mockCache = MockCache()
-            let appSymmetricKey = await self.crypto.deriveStrictSymmetricKey(
-                data: "secret".data(using: .utf8)!,
+            let appSymmetricKey = await self.session.deriveAppSymmetricKey(passwordData: "secret".data(using: .utf8)!,
                 salt: Data()
             )
 
@@ -361,8 +360,7 @@ actor SessionTests {
     @Test
     func refreshOneTimeKeys_recoversMLKEMBatch_whenServerReturnsNoIdentities() async throws {
         let mockCache = MockCache()
-        let appSymmetricKey = await self.crypto.deriveStrictSymmetricKey(
-            data: "secret".data(using: .utf8)!,
+        let appSymmetricKey = await self.session.deriveAppSymmetricKey(passwordData: "secret".data(using: .utf8)!,
             salt: Data()
         )
 
@@ -423,8 +421,7 @@ actor SessionTests {
     @Test
     func concurrentCurveAndMLKEMReplenishmentPreservesBothPrivateBatches() async throws {
         let mockCache = MockCache()
-        let appSymmetricKey = await self.crypto.deriveStrictSymmetricKey(
-            data: "secret".data(using: .utf8)!,
+        let appSymmetricKey = await self.session.deriveAppSymmetricKey(passwordData: "secret".data(using: .utf8)!,
             salt: Data()
         )
 
@@ -491,10 +488,9 @@ actor SessionTests {
     }
 
     @Test
-    func refreshOneTimeKeys_doesNotPersistGeneratedX25519Keys_whenUploadFails() async throws {
+    func refreshOneTimeKeys_keepsNoGeneratedPrivateKeys_whenUploadRejected() async throws {
         let mockCache = MockCache()
-        let appSymmetricKey = await self.crypto.deriveStrictSymmetricKey(
-            data: "secret".data(using: .utf8)!,
+        let appSymmetricKey = await self.session.deriveAppSymmetricKey(passwordData: "secret".data(using: .utf8)!,
             salt: Data()
         )
 
@@ -543,7 +539,7 @@ actor SessionTests {
         #expect(refreshedContext.activeUserConfiguration.signedOneTimePublicKeys.count == retainedIds.count)
         #expect(
             refreshedContext.sessionUser.deviceKeys.oneTimePrivateKeys.count == bundle.deviceKeys.oneTimePrivateKeys.count,
-            "Failed uploads must not persist generated private keys, but already-local private keys remain for in-flight messages.")
+            "A rejected upload takes back the private keys stored ahead of it and publishes no public.")
         #expect(Set(refreshedContext.activeUserConfiguration.signedOneTimePublicKeys.map(\.id)) == Set(retainedIds))
 
         await session.shutdown()
@@ -552,8 +548,7 @@ actor SessionTests {
     @Test
     func refreshOneTimeKeys_forceReplenish_topsUp_whenAboveLowWatermark() async throws {
         let mockCache = MockCache()
-        let appSymmetricKey = await self.crypto.deriveStrictSymmetricKey(
-            data: "secret".data(using: .utf8)!,
+        let appSymmetricKey = await self.session.deriveAppSymmetricKey(passwordData: "secret".data(using: .utf8)!,
             salt: Data()
         )
 
@@ -613,6 +608,7 @@ actor SessionTests {
 // MARK: - Mock Classes
 
 actor MockCache: PQSStore, PQSRecoveryStore {
+    init() { AppPasswordKDFTestOverride.iterations = 64 }
     var localSessionData: Data = .init()
     let recoveryLedger = InMemoryRecoveryLedger()
     var storedMessages: [UUID: SessionModels.EncryptedMessage] = [:]
@@ -712,6 +708,16 @@ actor MockCache: PQSStore, PQSRecoveryStore {
             senderSecretName: senderSecretName,
             senderDeviceId: senderDeviceId,
             envelopeMessageId: envelopeMessageId)
+    }
+    func fetchAcceptedEnvelope(
+        senderSecretName: String,
+        senderDeviceId: UUID,
+        frameFingerprint: Data
+    ) async throws -> AcceptedEnvelopeRecord? {
+        recoveryLedger.fetchAcceptedEnvelope(
+            senderSecretName: senderSecretName,
+            senderDeviceId: senderDeviceId,
+            frameFingerprint: frameFingerprint)
     }
     func pruneAcceptedEnvelopes(olderThan date: Date) async throws -> Int {
         recoveryLedger.pruneAcceptedEnvelopes(olderThan: date)
@@ -988,7 +994,7 @@ actor OTKSyncRaceTests {
         await session.setAppPassword("test")
         let passwordData = await session.appPassword.data(using: .utf8)!
         let saltData = try await store.fetchLocalDeviceSalt(keyData: passwordData)
-        let symmetricKey = await crypto.deriveStrictSymmetricKey(data: passwordData, salt: saltData)
+        let symmetricKey = await session.deriveAppSymmetricKey(passwordData: passwordData, salt: saltData)
 
         let data = try BinaryEncoder().encode(context)
         let encryptedData = try crypto.encrypt(data: data, symmetricKey: symmetricKey)

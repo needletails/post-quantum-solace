@@ -268,6 +268,11 @@ public extension PQSSession {
             messageIds: unavailableEnvelopeMessageIds)
         let delegate = sessionDelegate
         for messageId in unavailableEnvelopeMessageIds {
+            // The sender's replay already landed; its earlier "unavailable" answer is stale.
+            if wasInboundResendSettled(sender: senderName, deviceId: senderDeviceId, sharedId: messageId) {
+                auditSink.log(.recovery, "pqs.recovery.unavailableNoticeIgnored reason=alreadyRecovered sharedId=\(messageId) sender=\(senderName) deviceId=\(senderDeviceId.uuidString)")
+                continue
+            }
             let newlyTerminal = markInboundContentUnrecoverable(
                 sender: senderName,
                 deviceId: senderDeviceId,
@@ -275,7 +280,7 @@ public extension PQSSession {
             guard newlyTerminal else { continue }
             auditSink.log(.recovery, "pqs.recovery.contentUnrecoverable sharedId=\(messageId) sender=\(senderName) deviceId=\(senderDeviceId.uuidString) reason=oobUnavailable")
             // Protocol signal: drives the transport's terminal purge of the
-            // spool copy. Same contract as pending-resend TTL / resend-cap.
+            // spool copy.
             _ = await scheduleTransportProtocolWork {
                 await delegate?.inboundContentUnrecoverable(
                     senderSecretName: senderName,
@@ -374,6 +379,9 @@ public extension PQSSession {
         administrator: String,
         members: Set<String>,
         operators: Set<String>,
+        title: String? = nil,
+        image: Data? = nil,
+        imageVersion: UInt64? = nil,
         welcomeMessage: String? = nil,
         transportInfo: Data? = nil,
         shouldSynchronize: Bool = true
@@ -387,7 +395,9 @@ public extension PQSSession {
             name: channelName,
             administrator: administrator,
             members: members,
-            operators: operators)
+            operators: operators,
+            title: title
+        ).updatingImage(image, version: imageVersion)
         
         let metadata = try BinaryEncoder().encode(info)
         
@@ -444,6 +454,9 @@ public extension PQSSession {
         administrator: String,
         members: Set<String>,
         operators: Set<String>,
+        title: String? = nil,
+        image: Data? = nil,
+        imageVersion: UInt64? = nil,
         shouldSynchronize: Bool
     ) async throws {
         guard let cache else {
@@ -454,6 +467,9 @@ public extension PQSSession {
             administrator: administrator,
             members: members,
             operators: operators,
+            title: title,
+            image: image,
+            imageVersion: imageVersion,
             symmetricKey: getDatabaseSymmetricKey(),
             session: self,
             cache: cache,
@@ -817,5 +833,26 @@ extension PQSSession: ContactService {
                 symmetricKey: symmetricKey
             )
         }
+    }
+
+    /// Deletes a communication from the store and the in-memory cache together.
+    ///
+    /// Deleting on the persistence host directly leaves the cache holding the model, so
+    /// ``conversation(for:)`` keeps returning a conversation the store no longer has.
+    /// - Throws: `PQSError.databaseNotInitialized` before the cache exists, or the store's error.
+    public func deleteCommunication(_ communication: BaseCommunication) async throws {
+        guard let cache else { throw PQSError.databaseNotInitialized }
+        try await cache.deleteCommunication(communication)
+    }
+
+    /// Deletes a contact from the store and the in-memory cache together.
+    ///
+    /// Deleting on the persistence host directly leaves the cache holding the model, so the
+    /// next `createContact` for that name finds a contact the store no longer has and fails
+    /// updating its row.
+    /// - Throws: `PQSError.databaseNotInitialized` before the cache exists, or the store's error.
+    public func deleteContact(_ id: UUID) async throws {
+        guard let cache else { throw PQSError.databaseNotInitialized }
+        try await cache.deleteContact(id)
     }
 }
