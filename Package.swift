@@ -30,8 +30,7 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/needletails/double-ratchet-kit.git", branch: "migrate/away-from-needletails-swift-crypto"),
         .package(url: "https://github.com/needletails/binary-codable.git", "1.1.1"..<"2.0.0"),
-        .package(url: "https://github.com/needletails/needletail-logger.git", from: "3.3.1"),
-        .package(url: "https://github.com/needletails/needletail-algorithms.git", from: "2.0.5")
+        .package(url: "https://github.com/needletails/needletail-logger.git", from: "3.3.1")
     ],
     targets: [
         .target(
@@ -53,7 +52,6 @@ let package = Package(
         .target(name: "SessionModels", dependencies: [
             .product(name: "BinaryCodable", package: "binary-codable"),
             .product(name: "DoubleRatchetKit", package: "double-ratchet-kit"),
-            .product(name: "NeedleTailAlgorithms", package: "needletail-algorithms")
         ]),
         .testTarget(
             name: "PostQuantumSolaceTests",
