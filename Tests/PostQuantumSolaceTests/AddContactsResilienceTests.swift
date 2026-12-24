@@ -178,7 +178,7 @@ private actor FailingConfigurationTransport: PQSTransport, PQSKeyDirectory, PQSR
     func sendOutOfBandResendUnavailable(unavailableEnvelopeMessageIds _: [String], to _: String, deviceId _: UUID, respondingDeviceId _: UUID) async throws {}
 }
 
-private actor RecordingReceiver: MessageStoreObserver {
+actor RecordingReceiver: MessageStoreObserver {
     var createdContactNames: [String] = []
 
     func createdContact(_ contact: Contact) async throws {
@@ -198,7 +198,7 @@ private actor RecordingReceiver: MessageStoreObserver {
     func createdChannel(_: BaseCommunication) async {}
 }
 
-private actor RecordingHostDelegate: MessagingPolicy, RecoveryObserver {
+actor RecordingHostDelegate: MessagingPolicy, RecoveryObserver {
     struct SynchronizeFailed: Error {}
 
     var metadataRequests: [MessageRecipient] = []

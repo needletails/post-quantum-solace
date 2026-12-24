@@ -61,6 +61,11 @@ public extension PQSStore {
         try await deleteLocalSessionContext()
         try await createLocalSessionContext(data)
     }
+
+    /// A store has no contact changes of its own to keep apart: see the requirement.
+    func changingContacts<T: Sendable>(_ change: @Sendable () async throws -> T) async throws -> T {
+        try await change()
+    }
 }
 
 /// Core session persistence. The atomic identity+job commit is required.
@@ -140,6 +145,16 @@ public protocol PQSStore: Sendable {
     /// - Parameter id: The unique identifier of the contact to be removed.
     /// - Throws: An error if the operation fails.
     func deleteContact(_ id: UUID) async throws
+
+    /// Runs `change`, one read, change and store of a contact record, with no other such
+    /// change in between.
+    ///
+    /// A contact's record is one row holding values of several owners: the friendship state,
+    /// the friend's devices, a host's own values. Each owner reads the record, sets its value
+    /// and stores the whole record, so two changes made at the same moment each stored a
+    /// record without the other's value. The session's cache keeps them apart; a store, which
+    /// only writes the rows it is handed, has the default, which runs `change` at once.
+    func changingContacts<T: Sendable>(_ change: @Sendable () async throws -> T) async throws -> T
 
     /// Fetches all communications from the database.
     /// - Returns: An array of `BaseCommunication` objects.

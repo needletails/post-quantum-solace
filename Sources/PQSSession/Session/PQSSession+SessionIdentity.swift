@@ -2380,21 +2380,34 @@ public extension PQSSession {
         symmetricKey: SymmetricKey
     ) async {
         guard let cache else { return }
+        // A contact keeps no one-time keys. Compared with them, the contact was stored again
+        // at every refresh: the directory lists other keys once some are spent.
+        let configuration = configuration.withoutOneTimeKeys
         do {
             let encodedRemote = try BinaryEncoder().encode(configuration)
-            for contact in try await cache.fetchContacts() {
-                guard var props = await contact.props(symmetricKey: symmetricKey),
-                      props.secretName == secretName
-                else { continue }
-                guard props.configuration.signingPublicKey == configuration.signingPublicKey else {
-                    continue
+            // The record is read, changed and stored as one change (`changingContacts`): a
+            // host's change of this contact made at the same moment would otherwise store the
+            // older document, or this one store a record without the host's value.
+            let converged = try await cache.changingContacts {
+                var converged = false
+                for contact in try await cache.fetchContacts() {
+                    guard var props = await contact.props(symmetricKey: symmetricKey),
+                          props.secretName == secretName
+                    else { continue }
+                    guard props.configuration.signingPublicKey == configuration.signingPublicKey else {
+                        continue
+                    }
+                    if (try? BinaryEncoder().encode(props.configuration)) == encodedRemote {
+                        continue
+                    }
+                    props.configuration = configuration
+                    _ = try await contact.updateProps(symmetricKey: symmetricKey, props: props)
+                    try await cache.updateContact(contact)
+                    converged = true
                 }
-                if (try? BinaryEncoder().encode(props.configuration)) == encodedRemote {
-                    continue
-                }
-                props.configuration = configuration
-                _ = try await contact.updateProps(symmetricKey: symmetricKey, props: props)
-                try await cache.updateContact(contact)
+                return converged
+            }
+            if converged {
                 logger.log(
                     level: .info,
                     message: "Converged persisted contact configuration for \(secretName) after identity refresh")
@@ -2431,24 +2444,30 @@ public extension PQSSession {
             throw PQSError.databaseNotInitialized
         }
         let symmetricKey = try await getDatabaseSymmetricKey()
-        var found: (contact: ContactModel, props: ContactModel.UnwrappedProps)?
-        for contact in try await cache.fetchContacts() {
-            if let props = await contact.props(symmetricKey: symmetricKey), props.secretName == secretName {
-                found = (contact, props)
-                break
+        // The record is read, changed and stored as one change (`changingContacts`): a host's
+        // change of this contact made at the same moment would otherwise store the old account
+        // key, or this one store a record without the host's value.
+        let updated = try await cache.changingContacts {
+            var found: (contact: ContactModel, props: ContactModel.UnwrappedProps)?
+            for contact in try await cache.fetchContacts() {
+                if let props = await contact.props(symmetricKey: symmetricKey), props.secretName == secretName {
+                    found = (contact, props)
+                    break
+                }
             }
+            guard let found else {
+                throw PQSError.cannotFindContact
+            }
+            let updated = try ContactModel(
+                id: found.contact.id,
+                props: .init(
+                    secretName: secretName,
+                    configuration: proposedConfiguration,
+                    metadata: found.props.metadata),
+                symmetricKey: symmetricKey)
+            try await cache.updateContact(updated)
+            return updated
         }
-        guard let found else {
-            throw PQSError.cannotFindContact
-        }
-        let updated = try ContactModel(
-            id: found.contact.id,
-            props: .init(
-                secretName: secretName,
-                configuration: proposedConfiguration,
-                metadata: found.props.metadata),
-            symmetricKey: symmetricKey)
-        try await cache.updateContact(updated)
         for identity in try await cache.fetchSessionIdentities() {
             guard let props = await identity.props(symmetricKey: symmetricKey),
                   props.secretName == secretName else { continue }

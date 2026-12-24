@@ -12623,7 +12623,15 @@ actor MockIdentityStore: PQSStore, PQSRecoveryStore {
     func createContact(_ contact: SessionModels.ContactModel) async throws {
         contacts.append(row(contact))
     }
+    /// Runs once, when the next contact update reaches the store and before it is stored:
+    /// holds one writer at the store while a test makes another change.
+    var beforeNextContactUpdate: (@Sendable () async -> Void)?
+    func setBeforeNextContactUpdate(_ hook: (@Sendable () async -> Void)?) { beforeNextContactUpdate = hook }
     func updateContact(_ contact: SessionModels.ContactModel) async throws {
+        if let hook = beforeNextContactUpdate {
+            beforeNextContactUpdate = nil
+            await hook()
+        }
         if let index = contacts.firstIndex(where: { $0.id == contact.id }) {
             contacts[index] = row(contact)
         }

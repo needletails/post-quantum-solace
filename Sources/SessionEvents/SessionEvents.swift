@@ -711,8 +711,12 @@ package extension ContactService {
             throw PQSError.invalidSecretName
         }
         
-        // Check if the contact already exists
-        if let foundContact = try await cache.fetchContacts().asyncFirst(where: { await $0.props(symmetricKey: symmetricKey)?.secretName == newContactSecretName }) {
+        // Check if the contact already exists. Its record is read, changed and stored as one
+        // change (`changingContacts`): a host's change of this contact made at the same moment
+        // would otherwise store a record without this friendship state, or this one store a
+        // record without the host's value.
+        let existing: (contact: Contact, model: ContactModel)? = try await cache.changingContacts {
+            guard let foundContact = try await cache.fetchContacts().asyncFirst(where: { await $0.props(symmetricKey: symmetricKey)?.secretName == newContactSecretName }) else { return nil }
             guard let props = await foundContact.props(symmetricKey: symmetricKey) else {
                 throw PQSError.propsError
             }
@@ -774,6 +778,9 @@ package extension ContactService {
             )
             
             try await cache.updateContact(contactModel)
+            return (updatedContact, contactModel)
+        }
+        if let (updatedContact, contactModel) = existing {
             
             // Contact and communication rows can arrive independently on linked
             // devices, and a best-effort delete can leave only the contact row.
@@ -1056,83 +1063,85 @@ package extension ContactService {
     ) async throws {
         logger.log(level: .info, message: "Requesting friendship state change for \(contact.secretName) to state \(state).")
         
-        guard let foundContact = try await cache.fetchContacts().asyncFirst(where: { await $0.props(symmetricKey: symmetricKey)?.secretName == contact.secretName }) else { throw PQSError.cannotFindContact }
+        // The record is read, changed and stored as one change (`changingContacts`). A host's
+        // change of this contact made at the same moment would otherwise store a record without
+        // this state, or this one store a record without the host's value.
+        let (foundContact, change) = try await cache.changingContacts {
+            guard let foundContact = try await cache.fetchContacts().asyncFirst(where: { await $0.props(symmetricKey: symmetricKey)?.secretName == contact.secretName }) else { throw PQSError.cannotFindContact }
         
-        var currentMetadata: FriendshipMetadata?
-        // Prefer cache metadata so we branch from DB truth; the UI `contact` can lag behind.
-        if let foundProps = await foundContact.props(symmetricKey: symmetricKey),
-           let friendshipData = foundProps.metadata["friendshipMetadata"], !friendshipData.isEmpty {
-            currentMetadata = try BinaryDecoder().decode(FriendshipMetadata.self, from: friendshipData)
-        } else if let friendshipData = contact.metadata["friendshipMetadata"], !friendshipData.isEmpty {
-            currentMetadata = try BinaryDecoder().decode(FriendshipMetadata.self, from: friendshipData)
+            // The new state is worked out inside the contact's lock, from the state stored at that
+            // moment. Worked out from an earlier read, a second change to this contact could land in
+            // between and be overwritten by a state that never took it into account.
+            let change = try foundContact.changePropsMetadata(symmetricKey: symmetricKey, key: "friendshipMetadata") { stored in
+                var currentMetadata: FriendshipMetadata
+                // Prefer cache metadata so we branch from DB truth; the UI `contact` can lag behind.
+                if let friendshipData = stored, !friendshipData.isEmpty {
+                    currentMetadata = try BinaryDecoder().decode(FriendshipMetadata.self, from: friendshipData)
+                } else if let friendshipData = contact.metadata["friendshipMetadata"], !friendshipData.isEmpty {
+                    currentMetadata = try BinaryDecoder().decode(FriendshipMetadata.self, from: friendshipData)
+                } else {
+                    currentMetadata = FriendshipMetadata()
+                }
+
+                // Capture the pre-transition state so we can compute the server-side
+                // block/unblock flag from intent rather than the post-transition state.
+                // (newer metadata may restore `.accepted`, while older metadata may fall
+                // back to `.pending`, so the post-transition state is not a reliable
+                // signal for the server-side unblock packet.)
+                let priorMyState = currentMetadata.myState
+                let priorTheirState = currentMetadata.theirState
+                let wasBlocked = (priorMyState == .blocked || priorTheirState == .blocked)
+        
+                // Throw a typed error rather than silently `return`ing so the UI can
+                // surface a banner explaining why the action did nothing — the previous
+                // silent no-op masked legitimate user feedback (e.g. tapping "Add" on
+                // someone who'd already accepted, or trying to re-request a contact
+                // who'd previously declined).
+                if currentMetadata.ourState == .accepted && (state == .accepted || state == .requested) {
+                    throw FriendshipRequestError.alreadyAccepted
+                }
+                // `myState == .rejected` means the *other* party rejected this user.
+                // Allow defensive actions (block / unblock / cancel) but block re-
+                // requesting someone who already declined so the rejected user can't
+                // spam the rejecter.
+                if currentMetadata.myState == .rejected && state == .requested {
+                    throw FriendshipRequestError.previouslyRejectedByContact
+                }
+                switch state {
+                case .pending:
+                    currentMetadata.resetToPendingState()
+                case .requested:
+                    currentMetadata.setRequestedState()
+                case .accepted:
+                    currentMetadata.setAcceptedState()
+                case .blocked:
+                    currentMetadata.setBlockState(isBlocking: true)
+                case .blockedByOther:
+                    currentMetadata.setBlockState(isBlocking: false)
+                case .unblocked:
+                    // Was `setAcceptedState()`, which silently re-friended a previously
+                    // blocked contact and (because the post-transition `theirState`
+                    // became `.accepted`) suppressed the server-side unblock packet.
+                    // `unblockUser()` restores the pre-block relationship when newer
+                    // metadata contains that history, and falls back to pending for
+                    // older metadata. The explicit `wasBlocked` flag below tells the
+                    // server to drop its block entry.
+                    currentMetadata.unblockUser()
+                case .rejectedByOther, .mutuallyRejected, .rejected:
+                    currentMetadata.rejectRequest()
+                }
+        
+                let metadata = try BinaryEncoder().encode(currentMetadata)
+                return (metadata, (metadata, currentMetadata, wasBlocked))
+            }
+
+            // `updatePropsMetadata` mutated `foundContact` in place (reference type),
+            // so persisting the same instance writes the new friendship state through.
+            try await cache.updateContact(foundContact)
+            return (foundContact, change)
         }
-        if currentMetadata == nil {
-            currentMetadata = FriendshipMetadata()
-        }
-        
-        guard var currentMetadata else { return }
-        
-        // Capture the pre-transition state so we can compute the server-side
-        // block/unblock flag from intent rather than the post-transition state.
-        // (newer metadata may restore `.accepted`, while older metadata may fall
-        // back to `.pending`, so the post-transition state is not a reliable
-        // signal for the server-side unblock packet.)
-        let priorMyState = currentMetadata.myState
-        let priorTheirState = currentMetadata.theirState
-        let wasBlocked = (priorMyState == .blocked || priorTheirState == .blocked)
-        
-        // Throw a typed error rather than silently `return`ing so the UI can
-        // surface a banner explaining why the action did nothing — the previous
-        // silent no-op masked legitimate user feedback (e.g. tapping "Add" on
-        // someone who'd already accepted, or trying to re-request a contact
-        // who'd previously declined).
-        if currentMetadata.ourState == .accepted && (state == .accepted || state == .requested) {
-            throw FriendshipRequestError.alreadyAccepted
-        }
-        // `myState == .rejected` means the *other* party rejected this user.
-        // Allow defensive actions (block / unblock / cancel) but block re-
-        // requesting someone who already declined so the rejected user can't
-        // spam the rejecter.
-        if currentMetadata.myState == .rejected && state == .requested {
-            throw FriendshipRequestError.previouslyRejectedByContact
-        }
-        switch state {
-        case .pending:
-            currentMetadata.resetToPendingState()
-        case .requested:
-            currentMetadata.setRequestedState()
-        case .accepted:
-            currentMetadata.setAcceptedState()
-        case .blocked:
-            currentMetadata.setBlockState(isBlocking: true)
-        case .blockedByOther:
-            currentMetadata.setBlockState(isBlocking: false)
-        case .unblocked:
-            // Was `setAcceptedState()`, which silently re-friended a previously
-            // blocked contact and (because the post-transition `theirState`
-            // became `.accepted`) suppressed the server-side unblock packet.
-            // `unblockUser()` restores the pre-block relationship when newer
-            // metadata contains that history, and falls back to pending for
-            // older metadata. The explicit `wasBlocked` flag below tells the
-            // server to drop its block entry.
-            currentMetadata.unblockUser()
-        case .rejectedByOther, .mutuallyRejected, .rejected:
-            currentMetadata.rejectRequest()
-        }
-        
-        let metadata = try BinaryEncoder().encode(currentMetadata)
-        let updatedProps = try await foundContact.updatePropsMetadata(
-            symmetricKey: symmetricKey,
-            metadata: metadata,
-            with: "friendshipMetadata")
-        
-        guard let updatedProps else {
-            throw PQSError.propsError
-        }
-        
-        // `updatePropsMetadata` mutated `foundContact` in place (reference type),
-        // so persisting the same instance writes the new friendship state through.
-        try await cache.updateContact(foundContact)
+        let updatedProps = change.props
+        let (metadata, currentMetadata, wasBlocked) = change.outcome
         
         // Use cache-truth identity/config so downstream bundle matching and metadata
         // refresh listeners compare against the canonical contact record.

@@ -71,6 +71,14 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
     private var sessionIdentities = [SessionIdentity]()
     private var messages = [EncryptedMessage]()
     private var contacts = [ContactModel]()
+    /// Reads of the whole contact list in flight (`loadContacts()`).
+    private var contactLoadsReading = 0
+    /// A contact was stored while none was in memory and a list read overlapped the write:
+    /// that read may hold the row as it was, so the list is read again (`updateContact`).
+    private var contactListMayPredateAWrite = false
+    /// A contact change is running (`changingContacts`), and the ones waiting for their turn.
+    private var contactChangeRunning = false
+    private var contactChangesWaiting: [CheckedContinuation<Void, Never>] = []
     private var communicationTypes = [BaseCommunication]()
     private var jobs = [JobModel]()
     private var mediaJobs = [DataPacket]()
@@ -512,14 +520,60 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
 
     // MARK: - Contact Methods
 
+    /// Runs `change`, one read, change and store of a contact record, once every change asked
+    /// for before it has ended (see `PQSStore.changingContacts`).
+    ///
+    /// The session's contact changes and the host's each read a record, set a value and store
+    /// the whole record. Two at the same moment each stored a record without the other's
+    /// value. `change` must not ask for another change: it would wait for itself.
+    func changingContacts<T: Sendable>(_ change: @Sendable () async throws -> T) async throws -> T {
+        await beginContactChange()
+        defer { endContactChange() }
+        return try await change()
+    }
+
+    /// Returns when it is this contact change's turn. Every call is followed by one
+    /// `endContactChange()`, whether the change stored anything or threw.
+    func beginContactChange() async {
+        if contactChangeRunning {
+            await withCheckedContinuation { contactChangesWaiting.append($0) }
+        }
+        contactChangeRunning = true
+    }
+
+    /// Ends the running contact change: the turn passes to the one that has waited longest.
+    func endContactChange() {
+        if contactChangesWaiting.isEmpty {
+            contactChangeRunning = false
+        } else {
+            contactChangesWaiting.removeFirst().resume()
+        }
+    }
+
     /// Fetches all contacts from the cache or store.
     /// - Returns: An array of contacts.
     /// - Throws: An error if fetching fails.
     func fetchContacts() async throws -> [ContactModel] {
-        if contacts.isEmpty {
-            contacts = try await reloaded({ contacts }) { try await store.fetchContacts() }
+        if contacts.isEmpty || contactListMayPredateAWrite {
+            try await loadContacts()
         }
         return contacts
+    }
+
+    /// Reads every contact from the store into memory (see `reloaded(_:_:)`).
+    private func loadContacts() async throws {
+        contactLoadsReading += 1
+        defer { contactLoadsReading -= 1 }
+        // This read begins after every write stored so far. If it fails, or its caller is
+        // cancelled, the list is still owed a read: the next fetch makes it.
+        let owed = contactListMayPredateAWrite
+        contactListMayPredateAWrite = false
+        do {
+            contacts = try await reloaded({ contacts }) { try await store.fetchContacts() }
+        } catch {
+            if owed { contactListMayPredateAWrite = true }
+            throw error
+        }
     }
 
     /// Creates a new contact and caches it.
@@ -535,6 +589,19 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
     /// - Parameter contact: The contact to be updated.
     /// - Throws: An error if the update fails.
     func updateContact(_ contact: ContactModel) async throws {
+        // With no contact in memory there is no older copy to replace, and the first fetch
+        // reads this row from the store: the list is not loaded to hold one row. A host stores
+        // a contact per incoming message (its unread count), and a process that only receives
+        // (an iOS notification extension, 24 MB) would otherwise hold every contact for it.
+        // A load that overlapped the store write may have read the row as it was: read again.
+        if contacts.isEmpty {
+            try await store.updateContact(contact)
+            if !contacts.isEmpty || contactLoadsReading > 0 {
+                contactListMayPredateAWrite = true
+                try await loadContacts()
+            }
+            return
+        }
         // Persist first, then publish (see `reloaded(_:_:)`). Stores throw for a missing row
         // (GRDB `RecordError.recordNotFound`), so a nonexistent contact still fails loudly and
         // never lands in memory. Memory can lag the store (e.g. a contact re-created around a
@@ -753,7 +820,7 @@ actor SessionCache: PQSStore, PQSRecoveryStore {
     /// Use this to synchronize the in-memory cache with the latest data from the store.
     func refreshCache() async throws {
         sessionIdentities = try await reloaded({ sessionIdentities }) { try await store.fetchSessionIdentities() }
-        contacts = try await reloaded({ contacts }) { try await store.fetchContacts() }
+        try await loadContacts()
         communicationTypes = try await reloaded({ communicationTypes }) { try await store.fetchCommunications() }
         jobs = try await reloaded({ jobs }) { try await store.fetchJobs() }
         mediaJobs = try await reloaded({ mediaJobs }) { try await store.fetchAllMediaJobs() }

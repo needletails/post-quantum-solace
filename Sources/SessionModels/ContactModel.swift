@@ -174,11 +174,23 @@ public final class ContactModel: SecureModelProtocol, Codable, @unchecked Sendab
         symmetricKey: SymmetricKey
     ) throws {
         self.id = id
-        let data = try BinaryEncoder().encode(props)
+        let data = try BinaryEncoder().encode(Self.asStored(props))
         guard let encryptedData = try crypto.encrypt(data: data, symmetricKey: symmetricKey) else {
             throw PQSError.encryptionFailed
         }
         self.storage = encryptedData
+    }
+
+    /// `props` as a record stores them: all of it but the friend's one-time keys.
+    ///
+    /// The directory's account document lists those, 100 of each kind for a device (about
+    /// 210 KB). Whoever starts a session with the friend spends one straight from the
+    /// directory, and nothing reads them from a contact. Stored, they made a contact's record
+    /// about 216 KB where 6 KB hold it, and a host reads every record to find one contact.
+    private static func asStored(_ props: UnwrappedProps) -> UnwrappedProps {
+        var props = props
+        props.configuration = props.configuration.withoutOneTimeKeys
+        return props
     }
     
     /// Initializes a new instance of `ContactModel` with existing encrypted data.
@@ -230,7 +242,7 @@ public final class ContactModel: SecureModelProtocol, Codable, @unchecked Sendab
     /// - Throws: `PQSError.encryptionFailed` if encryption fails, or other errors from
     ///   the serialization process.
     public func updateProps(symmetricKey: SymmetricKey, props: UnwrappedProps) async throws -> UnwrappedProps? {
-        let data = try BinaryEncoder().encode(props)
+        let data = try BinaryEncoder().encode(Self.asStored(props))
         do {
             try lock.withLock { [weak self] in
                 guard let self else { throw PQSError.encryptionFailed }
@@ -258,9 +270,44 @@ public final class ContactModel: SecureModelProtocol, Codable, @unchecked Sendab
     /// - Returns: The updated decrypted properties as `UnwrappedProps` for verification.
     /// - Throws: Various errors if decryption, encryption, or serialization fails.
     public func updatePropsMetadata(symmetricKey: SymmetricKey, metadata: Data, with key: String) async throws -> UnwrappedProps? {
-        var props = try await decryptProps(symmetricKey: symmetricKey)
-        props.metadata[key] = metadata
-        return try await updateProps(symmetricKey: symmetricKey, props: props)
+        try changePropsMetadata(symmetricKey: symmetricKey, key: key) { _ in (metadata, ()) }.props
+    }
+
+    /// Reads the value stored under one metadata key, lets `change` work out its replacement and
+    /// writes the record back, all in one hold of the lock.
+    ///
+    /// With the lock released between the read and the write, two callers setting different keys
+    /// at the same moment each wrote the record back without the other's key. A caller that
+    /// works out a key's new value from its stored one must do that in `change`: worked out from
+    /// an earlier read, it overwrites a write to the same key that landed in between.
+    ///
+    /// `change` runs while the lock is held, so it must not use this contact.
+    ///
+    /// - Parameters:
+    ///   - symmetricKey: The symmetric key used for encryption and decryption.
+    ///   - key: The metadata key to change.
+    ///   - change: Receives the stored value, nil when the key is not set, and returns the value
+    ///     to store with anything the caller wants back. Nothing is written when it throws.
+    /// - Returns: The record as written, and what `change` handed back.
+    package func changePropsMetadata<Outcome>(
+        symmetricKey: SymmetricKey,
+        key: String,
+        _ change: (_ stored: Data?) throws -> (metadata: Data, outcome: Outcome)
+    ) throws -> (props: UnwrappedProps, outcome: Outcome) {
+        try lock.withLock {
+            guard let decrypted = try crypto.decrypt(data: storage, symmetricKey: symmetricKey) else {
+                throw PQSError.decryptionFailed
+            }
+            // A record stored with the friend's one-time keys is written back without them.
+            var props = Self.asStored(try BinaryDecoder().decode(UnwrappedProps.self, from: decrypted))
+            let changed = try change(props.metadata[key])
+            props.metadata[key] = changed.metadata
+            guard let encryptedData = try crypto.encrypt(data: BinaryEncoder().encode(props), symmetricKey: symmetricKey) else {
+                throw PQSError.encryptionFailed
+            }
+            storage = encryptedData
+            return (props, changed.outcome)
+        }
     }
     
     /// Creates a decrypted model of the specified type from the contact properties.
@@ -301,51 +348,51 @@ public final class ContactModel: SecureModelProtocol, Codable, @unchecked Sendab
     /// - Returns: The updated decrypted properties as `UnwrappedProps` for verification.
     /// - Throws: `Errors.propsError` if decryption fails, or other errors from the update process.
     public func updateContact(_ metadata: ContactMetadata, symmetricKey: SymmetricKey) async throws -> UnwrappedProps? {
-        guard let props = await props(symmetricKey: symmetricKey) else {
+        guard await props(symmetricKey: symmetricKey) != nil else {
             throw Errors.propsError
         }
         
-        var contactMetadata: ContactMetadata
-        if let contactData = props.metadata["contactMetadata"], !contactData.isEmpty {
-            // Decode the existing metadata
-            contactMetadata = try BinaryDecoder().decode(ContactMetadata.self, from: contactData)
-            // Update properties only if they are not nil
-            if let status = metadata.status {
-                contactMetadata.status = status
+        // The merge runs in the same hold of the lock as the write. Merged from an earlier read,
+        // two calls changing different details at the same moment each wrote the details back
+        // without the other's change.
+        return try changePropsMetadata(symmetricKey: symmetricKey, key: "contactMetadata") { stored in
+            var contactMetadata: ContactMetadata
+            if let contactData = stored, !contactData.isEmpty {
+                // Decode the existing metadata
+                contactMetadata = try BinaryDecoder().decode(ContactMetadata.self, from: contactData)
+                // Update properties only if they are not nil
+                if let status = metadata.status {
+                    contactMetadata.status = status
+                }
+                if let nickname = metadata.nickname {
+                    contactMetadata.nickname = nickname
+                }
+                if let firstName = metadata.firstName {
+                    contactMetadata.firstName = firstName
+                }
+                if let lastName = metadata.lastName {
+                    contactMetadata.lastName = lastName
+                }
+                if let email = metadata.email {
+                    contactMetadata.email = email
+                }
+                if let image = metadata.image {
+                    contactMetadata.image = image
+                }
+            } else {
+                contactMetadata = ContactMetadata(
+                    status: metadata.status,
+                    nickname: metadata.nickname,
+                    firstName: metadata.firstName,
+                    lastName: metadata.lastName,
+                    email: metadata.email,
+                    image: metadata.image
+                )
             }
-            if let nickname = metadata.nickname {
-                contactMetadata.nickname = nickname
-            }
-            if let firstName = metadata.firstName {
-                contactMetadata.firstName = firstName
-            }
-            if let lastName = metadata.lastName {
-                contactMetadata.lastName = lastName
-            }
-            if let email = metadata.email {
-                contactMetadata.email = email
-            }
-            if let image = metadata.image {
-                contactMetadata.image = image
-            }
-        } else {
-            contactMetadata = ContactMetadata(
-                status: metadata.status,
-                nickname: metadata.nickname,
-                firstName: metadata.firstName,
-                lastName: metadata.lastName,
-                email: metadata.email,
-                image: metadata.image
-            )
-        }
         
-        let metadata = try BinaryEncoder().encode(contactMetadata)
-        // Encode the updated metadata
-        return try await updatePropsMetadata(
-            symmetricKey: symmetricKey,
-            metadata: metadata,
-            with: "contactMetadata"
-        )
+            // Encode the updated metadata
+            return (try BinaryEncoder().encode(contactMetadata), ())
+        }.props
     }
     
     /// An enumeration representing possible errors that can occur within the `ContactModel`.
@@ -363,5 +410,16 @@ public final class ContactModel: SecureModelProtocol, Codable, @unchecked Sendab
         public var failureReason: String? {
             "Decryption failed or properties cannot be accessed"
         }
+    }
+}
+
+extension UserConfiguration {
+    /// This account document as a contact keeps it: the account's signing key and its devices,
+    /// without the account's one-time keys (see `ContactModel`, which stores none).
+    package var withoutOneTimeKeys: UserConfiguration {
+        var document = self
+        document.signedOneTimePublicKeys.removeAll()
+        document.signedMLKEMOneTimePublicKeys.removeAll()
+        return document
     }
 }
