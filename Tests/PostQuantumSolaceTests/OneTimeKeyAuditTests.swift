@@ -97,7 +97,8 @@ extension MessagePipelineSequenceTests {
         // whole URL in the error's userInfo.
         let url = "https://server.example/api/auth/one-time-keys/a/alice_secretname/\(UUID().uuidString)"
         await transport.setOTKUploadFailCount(1, error: URLError(.timedOut, userInfo: [
-            NSURLErrorFailingURLStringErrorKey: url,
+            // The older key for the URL as text, still set by URLSession; its constant is deprecated.
+            "NSErrorFailingURLStringKey": url,
             NSURLErrorFailingURLErrorKey: try #require(URL(string: url)),
         ]))
 

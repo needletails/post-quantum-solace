@@ -179,7 +179,7 @@ actor ContactOneTimeKeysTests {
         await directory.upsertUserConfiguration(secretName: "carol", deviceId: friend.deviceId, config: spent)
         _ = try await session.refreshIdentities(secretName: "carol", forceRefresh: true)
 
-        #expect(try #require(await store.contacts.first) === rowBefore, "the contact was stored again because the directory listed other one-time keys")
+        #expect(try await store.contacts.first === rowBefore, "the contact was stored again because the directory listed other one-time keys")
     }
 
     @Test("a contact stored with one-time keys is stored without them at the friend's next identity refresh")

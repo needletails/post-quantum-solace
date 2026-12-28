@@ -35,7 +35,8 @@ struct PQSAuditLogTests {
         let url = URL(string: "https://example.test/api/auth/rotated-keys/alice/11111111-1111-1111-1111-111111111111")!
         let error = URLError(.cannotConnectToHost, userInfo: [
             NSURLErrorFailingURLErrorKey: url,
-            NSURLErrorFailingURLStringErrorKey: url.absoluteString,
+            // The older key for the URL as text, still set by URLSession; its constant is deprecated.
+            "NSErrorFailingURLStringKey": url.absoluteString,
             NSLocalizedDescriptionKey: "Could not connect to \(url.absoluteString)",
         ])
         let described = PQSAuditRedaction.describe(error)
