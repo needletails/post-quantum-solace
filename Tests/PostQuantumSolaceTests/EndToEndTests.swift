@@ -8757,12 +8757,15 @@ actor EndToEndTests {
             }
         }
         
+        // By id: the friendship request's row already makes the count non-zero.
+        let baselineId = "archived-response-baseline-\(UUID().uuidString)"
         try await _senderSession.send(
             recipient: .nickname("bob"),
-            text: "baseline before archived response")
-        
+            text: "baseline before archived response",
+            sharedIdOverride: baselineId)
+
         #expect(
-            await waitUntil { await recipientStore.createdMessages.count > 0 },
+            await persisted(_recipientSession, baselineId),
             "Baseline message should establish the active ratchet before archiving")
         
         guard let aliceDeviceId = await _senderSession.sessionContext?.sessionUser.deviceId else {
@@ -9006,12 +9009,15 @@ actor EndToEndTests {
             }
         }
         
+        // By id: the friendship request's row already makes the count non-zero.
+        let baselineId = "control-replay-baseline-\(UUID().uuidString)"
         try await _senderSession.send(
             recipient: .nickname("bob"),
-            text: "baseline before control replay")
-        
+            text: "baseline before control replay",
+            sharedIdOverride: baselineId)
+
         #expect(
-            await waitUntil { await recipientStore.createdMessages.count > 0 },
+            await persisted(_recipientSession, baselineId),
             "Baseline message should establish the ratchet before replaying a control frame")
         
         let intentId = UUID()
@@ -10081,40 +10087,46 @@ actor EndToEndTests {
             // Alice sends a message -- Bob will hit sessionDecryptionError internally.
             // The ratchet succeeds, payload decode fails once, and recovery should request resend
             // without rotating local identity material.
+            // Both messages are looked up by id: the friendship request's row already
+            // makes the count non-zero, and a late replay would raise it for the follow-up.
+            let triggerId = "decode-failure-trigger-\(UUID().uuidString)"
+            let followUpId = "decode-failure-follow-up-\(UUID().uuidString)"
             try await _senderSession.send(
                 recipient: .nickname("bob"),
-                text: "trigger decode failure")
-            
+                text: "trigger decode failure",
+                sharedIdOverride: triggerId)
+
             // Wait for the resend request to reach Alice and for the replayed message to decrypt.
             for _ in 0..<80 {
                 if await repairProbe.sawResendRequest,
-                   await recipientStore.createdMessages.count > 0 { break }
+                   await recipientStore.createdMessages.contains(where: { $0.sharedId == triggerId }) { break }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            
+
             let rotationCountAfter = await bobTransport.publishRotatedKeysCallCount
             #expect(
                 rotationCountAfter == rotationCountBefore,
                 "sessionDecryptionError should not trigger compromise rotation (got \(rotationCountAfter) vs \(rotationCountBefore))")
             #expect(await repairProbe.sawResendRequest, "sessionDecryptionError should request resend")
-            #expect(await recipientStore.createdMessages.count > 0, "The replayed message should eventually decrypt after resend")
-            
+            #expect(
+                await recipientStore.createdMessages.contains(where: { $0.sharedId == triggerId }),
+                "The replayed message should eventually decrypt after resend")
+
             try await Task.sleep(for: .milliseconds(500))
-            
-            let msgCountBefore = await recipientStore.createdMessages.count
-            
+
             // Send a follow-up message to verify the session recovers
             try await _senderSession.send(
                 recipient: .nickname("bob"),
-                text: "post-recovery message")
-            
+                text: "post-recovery message",
+                sharedIdOverride: followUpId)
+
             for _ in 0..<120 {
-                if await recipientStore.createdMessages.count > msgCountBefore { break }
+                if await recipientStore.createdMessages.contains(where: { $0.sharedId == followUpId }) { break }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            
+
             #expect(
-                await recipientStore.createdMessages.count > msgCountBefore,
+                await recipientStore.createdMessages.contains(where: { $0.sharedId == followUpId }),
                 "After resend-based recovery from sessionDecryptionError, subsequent messages should decrypt cleanly")
             await cleanup()
         } catch {
@@ -10270,9 +10282,11 @@ actor EndToEndTests {
         
         // Warm-up: the first send pays PQXDH and identity refresh for every device lane.
         // Only steady-state fan-out is timed.
-        try await aliceSession.send(recipient: .nickname("bob"), text: "fan-out warm-up")
+        // By id: the friendship request's row already meets a count of one.
+        let warmUpId = "fan-out-warm-up-\(UUID().uuidString)"
+        try await aliceSession.send(recipient: .nickname("bob"), text: "fan-out warm-up", sharedIdOverride: warmUpId)
         #expect(
-            await pollUntil(timeout: 30) { await recipientStore.createdMessages.count >= 1 },
+            await persisted(bobSession, warmUpId),
             "warm-up message should decrypt on bob before timing")
         
         let bobDeviceCount = try await aliceSession.getSessionIdentities(with: "bob").count
@@ -10438,33 +10452,52 @@ actor EndToEndTests {
         #expect(laneReady, "friendship bootstrap should establish the alice→bob lane before timing")
         _ = try await bobSession.refreshIdentities(secretName: "alice", forceRefresh: true)
         
+        // Every wait below names its messages. A row count is met early by the friendship
+        // request's row and by a session's own outbound rows, and bob's rows would then be
+        // archived and rewritten while he is still decrypting (the ten-lane test failed
+        // that way on macOS CI, 2027-01-01).
+        let runId = UUID().uuidString
+        @Sendable func bobHolds(_ sharedIds: Set<String>) async -> Bool {
+            sharedIds.isSubset(of: Set(await recipientStore.createdMessages.map(\.sharedId)))
+        }
+
         // Baseline 1: every alice device bootstraps its lane into bob.
         for sender in senders {
-            try await sender.session.send(recipient: .nickname("bob"), text: "baseline from \(sender.name)")
+            try await sender.session.send(
+                recipient: .nickname("bob"),
+                text: "baseline from \(sender.name)",
+                sharedIdOverride: "baseline-\(sender.name)-\(runId)")
         }
-        #expect(
-            await pollUntil(timeout: 30) { await recipientStore.createdMessages.count >= senders.count },
-            "bob should decrypt one baseline message from each alice device")
-        
+        for sender in senders {
+            #expect(
+                await persisted(bobSession, "baseline-\(sender.name)-\(runId)"),
+                "bob should decrypt the baseline message from \(sender.name)")
+        }
+
         // Bob replies on every lane. Until an initiator processes the responder's first reply
         // it keeps sending PQXDH-initiating headers, and bob could bootstrap a fresh session
         // from such a header instead of walking the archive.
-        try await bobSession.send(recipient: .nickname("alice"), text: "reply from bob")
+        let replyId = "reply-from-bob-\(runId)"
+        try await bobSession.send(recipient: .nickname("alice"), text: "reply from bob", sharedIdOverride: replyId)
         for sender in senders {
             #expect(
-                await pollUntil(timeout: 30) { await sender.store.createdMessages.count >= 1 },
+                await persisted(sender.session, replyId),
                 "\(sender.name) should decrypt bob's reply so its lane leaves the initiating phase")
         }
-        
+
         // Baseline 2: confirmed lanes, so bob's active rows carry post-handshake state.
-        let confirmedTarget = await recipientStore.createdMessages.count + senders.count
         for sender in senders {
-            try await sender.session.send(recipient: .nickname("bob"), text: "confirmed baseline from \(sender.name)")
+            try await sender.session.send(
+                recipient: .nickname("bob"),
+                text: "confirmed baseline from \(sender.name)",
+                sharedIdOverride: "confirmed-\(sender.name)-\(runId)")
         }
-        #expect(
-            await pollUntil(timeout: 30) { await recipientStore.createdMessages.count >= confirmedTarget },
-            "bob should decrypt a post-handshake message from each alice device")
-        
+        for sender in senders {
+            #expect(
+                await persisted(bobSession, "confirmed-\(sender.name)-\(runId)"),
+                "bob should decrypt the post-handshake message from \(sender.name)")
+        }
+
         // Capture the next burst instead of delivering it. These frames are encrypted against
         // the lane state bob is about to archive.
         let messagesPerSender = 5
@@ -10478,7 +10511,10 @@ actor EndToEndTests {
         aliceChild2Transport.shouldDeliver = capture
         for index in 1...messagesPerSender {
             for sender in senders {
-                try await sender.session.send(recipient: .nickname("bob"), text: "in-flight #\(index) from \(sender.name)")
+                try await sender.session.send(
+                    recipient: .nickname("bob"),
+                    text: "in-flight #\(index) from \(sender.name)",
+                    sharedIdOverride: "in-flight-\(index)-\(sender.name)-\(runId)")
             }
         }
         let expectedCaptured = messagesPerSender * senders.count
@@ -10494,7 +10530,9 @@ actor EndToEndTests {
         aliceChild1Transport.shouldDeliver = dropAll
         aliceChild2Transport.shouldDeliver = dropAll
         bobTransport.shouldDeliver = dropAll
-        
+        // Bob's job loop stops before his rows are archived and rewritten.
+        await jobLoopIdle(bobSession)
+
         // Archive every active alice lane on bob, then give each active an initialized but
         // incompatible state so the replay must miss the active and decrypt from the archive.
         try await bobSession.createInactiveSessionSnapshot(for: "alice", policy: .archive)
@@ -10558,28 +10596,31 @@ actor EndToEndTests {
             }
         }
         #expect(firstFrames.count == senders.count, "each alice device should have a captured first frame")
-        
+        let firstIds = Set(firstFrames.compactMap(\.logicalMessageId))
+        let remainingIds = Set(remainingFrames.compactMap(\.logicalMessageId))
+        #expect(
+            firstIds.count == firstFrames.count && remainingIds.count == remainingFrames.count,
+            "every captured frame should carry the shared id it was sent with")
+
         let clock = ContinuousClock()
-        
+
         // Phase 1: active row misses, archive walk decrypts, archived row is promoted.
-        let archiveTarget = await recipientStore.createdMessages.count + firstFrames.count
         let archiveStart = clock.now
         for frame in firstFrames {
             aliceTransport.continuation?.yield(frame)
         }
-        let archiveDecrypted = await pollUntil(timeout: 90) { await recipientStore.createdMessages.count >= archiveTarget }
+        let archiveDecrypted = await pollUntil(timeout: 90) { await bobHolds(firstIds) }
         let archiveDuration = clock.now - archiveStart
         #expect(archiveDecrypted, "first frame from every alice device should decrypt from its archived snapshot")
         let promoted = await pollUntil(timeout: 15) { (try? await activeAliceLanesWithState()) ?? 0 >= senders.count }
         #expect(promoted, "archive fallback should promote one stateful active row per alice device")
         
         // Phase 2: the remaining captured frames decrypt on the promoted active rows.
-        let promotedTarget = await recipientStore.createdMessages.count + remainingFrames.count
         let promotedStart = clock.now
         for frame in remainingFrames {
             aliceTransport.continuation?.yield(frame)
         }
-        let promotedDecrypted = await pollUntil(timeout: 90) { await recipientStore.createdMessages.count >= promotedTarget }
+        let promotedDecrypted = await pollUntil(timeout: 90) { await bobHolds(remainingIds) }
         let promotedDuration = clock.now - promotedStart
         #expect(promotedDecrypted, "remaining in-flight frames should decrypt on the promoted lanes")
         
@@ -10588,14 +10629,20 @@ actor EndToEndTests {
         aliceChild1Transport.shouldDeliver = nil
         aliceChild2Transport.shouldDeliver = nil
         bobTransport.shouldDeliver = nil
-        let liveTarget = await recipientStore.createdMessages.count + expectedCaptured
+        var liveIds = Set<String>()
         let liveStart = clock.now
         for index in 1...messagesPerSender {
             for sender in senders {
-                try await sender.session.send(recipient: .nickname("bob"), text: "live #\(index) from \(sender.name)")
+                let liveId = "live-\(index)-\(sender.name)-\(runId)"
+                liveIds.insert(liveId)
+                try await sender.session.send(
+                    recipient: .nickname("bob"),
+                    text: "live #\(index) from \(sender.name)",
+                    sharedIdOverride: liveId)
             }
         }
-        let liveDecrypted = await pollUntil(timeout: 90) { await recipientStore.createdMessages.count >= liveTarget }
+        let expectedLiveIds = liveIds
+        let liveDecrypted = await pollUntil(timeout: 90) { await bobHolds(expectedLiveIds) }
         let liveDuration = clock.now - liveStart
         #expect(liveDecrypted, "live messages after promotion should decrypt on the active lanes")
         
