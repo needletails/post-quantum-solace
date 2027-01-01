@@ -85,7 +85,7 @@ lane never re-keys are bounded by normal batch key rotation.
 
 Implementation points:
 
-- `TaskProcessor.updateOneTimeKey(remove:)` (`TaskProcessor+Ratchet.swift`)
+- `MessagePipeline.updateOneTimeKey(remove:)` (`MessagePipeline+Ratchet.swift`)
   handles the consumption *request*: prune the spent signed public key,
   mint + publish the replacement, keep the private half. Replay-idempotent.
 - `loadKeys` never reads the pools. A lane's sending handshake takes the final
@@ -95,7 +95,7 @@ Implementation points:
   records it or touches a published key: the pools shrink only when a peer
   consumes a key.
 - `noteAcceptedInboundForDeferredOneTimeKeyConsumption`
-  (`TaskProcessor+RatchetInbound.swift`) records and confirms pending
+  (`MessagePipeline+RatchetInbound.swift`) records and confirms pending
   consumptions. It runs inside `finalizeAcceptedInbound`, i.e. only for
   frames whose accepted-ledger write succeeded — a rolled-back decrypt can
   neither record nor confirm.

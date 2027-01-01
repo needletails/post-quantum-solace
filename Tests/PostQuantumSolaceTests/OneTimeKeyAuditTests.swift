@@ -14,7 +14,7 @@ import Testing
 
 @testable import PQSSession
 
-extension TaskProcessorSequenceTests {
+extension MessagePipelineSequenceTests {
     private func startAuditedSession() async throws -> RecordingAuditSink {
         let sink = RecordingAuditSink()
         let identityStore = MockIdentityStore(mockUserData: .init(session: session), session: session, isSender: true)
@@ -97,7 +97,8 @@ extension TaskProcessorSequenceTests {
         // whole URL in the error's userInfo.
         let url = "https://server.example/api/auth/one-time-keys/a/alice_secretname/\(UUID().uuidString)"
         await transport.setOTKUploadFailCount(1, error: URLError(.timedOut, userInfo: [
-            NSURLErrorFailingURLStringErrorKey: url,
+            // The older key for the URL as text, still set by URLSession; its constant is deprecated.
+            "NSErrorFailingURLStringKey": url,
             NSURLErrorFailingURLErrorKey: try #require(URL(string: url)),
         ]))
 

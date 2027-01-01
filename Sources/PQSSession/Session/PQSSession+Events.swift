@@ -855,4 +855,44 @@ extension PQSSession: ContactService {
         guard let cache else { throw PQSError.databaseNotInitialized }
         try await cache.deleteContact(id)
     }
+
+    /// Stores a contact record the host changed, in the store and in the session's copy of its
+    /// contacts. A session that has not read its contacts reads none for this: its first read
+    /// loads the record as stored.
+    ///
+    /// Updating on the persistence host directly leaves the cache holding the older record,
+    /// and the session's next write of that contact (a friendship change, a peer's friendship
+    /// packet, refreshed keys) stores that older record: the host's change is gone.
+    /// - Throws: `PQSError.databaseNotInitialized` before the cache exists, or the store's error.
+    public func updateContact(_ contact: ContactModel) async throws {
+        guard let cache else { throw PQSError.databaseNotInitialized }
+        try await cache.updateContact(contact)
+    }
+
+    /// Runs `change`, one read, change and store of a contact record, with no other change of
+    /// a contact in between, the host's or the session's own.
+    ///
+    /// A host that changes a record reads it from its store, sets its value and stores it
+    /// with `updateContact(_:)`. The session changes records too: a block, a peer's friendship
+    /// packet, a peer's new devices. Made at the same moment, each stored a record without the
+    /// other's value. `change` holds the whole of one change, its read included. It must not
+    /// start another one, which would wait for this one to end.
+    ///
+    /// `change` runs where the caller runs (`isolation`), so a caller inside an actor uses that
+    /// actor's state in it as it does outside.
+    public func changingContacts<T>(
+        isolation: isolated (any Actor)? = #isolation,
+        _ change: () async throws -> T
+    ) async throws -> T {
+        guard let cache = await cache else { return try await change() }
+        await cache.beginContactChange()
+        do {
+            let result = try await change()
+            await cache.endContactChange()
+            return result
+        } catch {
+            await cache.endContactChange()
+            throw error
+        }
+    }
 }

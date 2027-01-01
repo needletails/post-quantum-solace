@@ -1066,14 +1066,15 @@ extension PQSSession {
         outboundDeviceSendRecordsByKey[logicalKey] = record
         outboundDeviceSendRecordsByKey[OutboundDeviceSendRecord.key(envelopeMessageId: envelopeId)] = record
         if outboundDeviceSendRecordsByKey.count > PQSSessionConstants.outboundDeviceSendRecordMaxCount {
+            // The oldest keys beyond the cap go, as many as the table is over by. A send
+            // adds one or two, so they are found by looking through the table, which
+            // costs far less than sorting all of it on every send.
             let overflow = outboundDeviceSendRecordsByKey.count
                 - PQSSessionConstants.outboundDeviceSendRecordMaxCount
-            let oldestKeys = outboundDeviceSendRecordsByKey
-                .sorted { $0.value.createdAt < $1.value.createdAt }
-                .prefix(overflow)
-                .map(\.key)
-            for oldKey in oldestKeys {
-                outboundDeviceSendRecordsByKey.removeValue(forKey: oldKey)
+            for _ in 0..<overflow {
+                guard let oldest = outboundDeviceSendRecordsByKey
+                    .min(by: { $0.value.createdAt < $1.value.createdAt }) else { break }
+                outboundDeviceSendRecordsByKey.removeValue(forKey: oldest.key)
             }
         }
         do {

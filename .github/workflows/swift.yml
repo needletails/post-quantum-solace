@@ -13,9 +13,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-          - os: macos-26
-            required_macos_major: '26'
-            required_xcode_major: '26'
+          - os: xcode-27
+            required_macos_major: '27'
+            required_xcode_major: '27'
 
     runs-on: ${{ matrix.os }}
 
@@ -27,7 +27,7 @@ jobs:
         if: ${{ runner.os == 'macOS' }}
         run: xcodebuild -version
 
-      - name: Require macOS 26 (macOS)
+      - name: Require macOS 27 (macOS)
         if: ${{ runner.os == 'macOS' }}
         shell: bash
         run: |
@@ -41,7 +41,7 @@ jobs:
             exit 1
           fi
 
-      - name: Require Xcode 26 (macOS)
+      - name: Require Xcode 27 (macOS)
         if: ${{ runner.os == 'macOS' }}
         shell: bash
         run: |
@@ -73,7 +73,7 @@ jobs:
           fi
           SWIFT_MAJOR="${BASH_REMATCH[1]}"
           SWIFT_MINOR="${BASH_REMATCH[2]}"
-          if (( SWIFT_MAJOR < 6 )) || { (( SWIFT_MAJOR == 6 )) && (( SWIFT_MINOR < 3 )); }; then
+          if (( SWIFT_MAJOR < 6 )) || { (( SWIFT_MAJOR == 6 )) && (( SWIFT_MINOR < 4 )); }; then
             echo "Swift 6.4+ is required (swift-tools-version: 6.4). Found: $SWIFT_VERSION_LINE" >&2
             exit 1
           fi
@@ -90,7 +90,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -y install libcurl4-openssl-dev binutils-gold
 
-      - name: Install Swift 6.4.2 with Swiftly (Linux)
+      - name: Install Swift 6.4.3 with Swiftly (Linux)
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: |
@@ -99,12 +99,12 @@ jobs:
           tar zxf swiftly-$(uname -m).tar.gz
           ./swiftly init --skip-install --assume-yes --quiet-shell-followup
           source ~/.local/share/swiftly/env.sh
-          swiftly install --assume-yes --use 6.4.2
+          swiftly install --assume-yes --use 6.4.3
 
           echo "Looking for Swift in toolchains directory..."
           ls -la "$HOME/.local/share/swiftly/toolchains/" || true
 
-          SWIFT_PATH=$(find "$HOME/.local/share/swiftly/toolchains/6.4.2" -name "swift" -type f 2>/dev/null | head -1)
+          SWIFT_PATH=$(find "$HOME/.local/share/swiftly/toolchains/6.4.3" -name "swift" -type f 2>/dev/null | head -1)
           if [ -n "$SWIFT_PATH" ]; then
             SWIFT_PATH=$(dirname "$SWIFT_PATH")
           else
@@ -126,9 +126,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Host OSS toolchain on macos-26 is 6.4.2; 6.4-RELEASE modules
+          # Host OSS toolchain on the runner is 6.4.3; 6.4-RELEASE modules
           # cannot be imported by that compiler.
-          printf 'y\n' | skip android sdk install --version 6.4.2 --swift-version 6.4.2
+          printf 'y\n' | skip android sdk install --version 6.4.3 --swift-version 6.4.3
 
       - name: Cache Swift packages
         uses: actions/cache@v4
@@ -150,4 +150,4 @@ jobs:
 
       - name: Skip Android build (macOS)
         if: ${{ runner.os == 'macOS' }}
-        run: skip android build --swift-version 6.4.2
+        run: skip android build --swift-version 6.4.3
