@@ -10,7 +10,7 @@ let package = Package(
     dependencies: [
         .package(name: "post-quantum-solace", path: ".."),
         .package(url: "https://github.com/ordo-one/benchmark.git", from: "1.47.0"),
-        .package(url: "https://github.com/needletails/double-ratchet-kit.git", from: "5.0.0"),
+        .package(url: "https://github.com/needletails/double-ratchet-kit.git", from: "5.0.1"),
         .package(url: "https://github.com/needletails/needletail-logger.git", from: "3.3.1"),
     ],
     targets: [
