@@ -10627,9 +10627,7 @@ actor EndToEndTests {
     /// Returns the captured frame and the ids of bob's rows for alice's device.
     private func prepareTenLanePeer(
         aliceTransport: _MockTransportDelegate,
-        bobTransport: _MockTransportDelegate,
-        senderStore: MockIdentityStore,
-        recipientStore: MockIdentityStore
+        bobTransport: _MockTransportDelegate
     ) async throws -> (frame: ReceivedMessage, laneIds: Set<UUID>, aliceDeviceId: UUID) {
         actor CaptureProbe {
             private(set) var captured: ReceivedMessage?
@@ -10652,14 +10650,21 @@ actor EndToEndTests {
         #expect(laneReady, "friendship bootstrap should establish the alice→bob lane")
         _ = try await bobSession.refreshIdentities(secretName: "alice", forceRefresh: true)
         
-        try await aliceSession.send(recipient: .nickname("bob"), text: "baseline")
-        #expect(await pollUntil(timeout: 30) { await recipientStore.createdMessages.count >= 1 })
-        try await bobSession.send(recipient: .nickname("alice"), text: "reply")
-        #expect(await pollUntil(timeout: 30) { await senderStore.createdMessages.count >= 1 })
-        let confirmedTarget = await recipientStore.createdMessages.count + 1
-        try await aliceSession.send(recipient: .nickname("bob"), text: "confirmed baseline")
-        #expect(await pollUntil(timeout: 30) { await recipientStore.createdMessages.count >= confirmedTarget })
-        
+        // Wait for each frame by its id, and for the receiver's job to finish. A row
+        // count is met early by the friendship request's row and by a session's own
+        // outbound row. On macOS CI (2027-01-01) the rows below were rewritten while
+        // bob was still decrypting "baseline", and the in-flight frame then
+        // decrypted on the active row.
+        let baselineId = "ten-lane-baseline-\(UUID().uuidString)"
+        try await aliceSession.send(recipient: .nickname("bob"), text: "baseline", sharedIdOverride: baselineId)
+        #expect(await persisted(bobSession, baselineId), "bob should persist the baseline frame")
+        let replyId = "ten-lane-reply-\(UUID().uuidString)"
+        try await bobSession.send(recipient: .nickname("alice"), text: "reply", sharedIdOverride: replyId)
+        #expect(await persisted(aliceSession, replyId), "alice should persist bob's reply")
+        let confirmedId = "ten-lane-confirmed-\(UUID().uuidString)"
+        try await aliceSession.send(recipient: .nickname("bob"), text: "confirmed baseline", sharedIdOverride: confirmedId)
+        #expect(await persisted(bobSession, confirmedId), "bob should persist the confirmed baseline frame")
+
         aliceTransport.shouldDeliver = { received in
             guard received.recipient == "bob", received.isContentMessage else { return true }
             await probe.capture(received)
@@ -10668,12 +10673,15 @@ actor EndToEndTests {
         try await aliceSession.send(recipient: .nickname("bob"), text: "in-flight")
         #expect(await pollUntil(timeout: 30) { await probe.captured != nil })
         let frame = try #require(await probe.captured)
-        
+
         // Isolate: nothing else crosses in either direction from here on.
         let dropAll: @Sendable (ReceivedMessage) async -> Bool = { _ in false }
         aliceTransport.shouldDeliver = dropAll
         bobTransport.shouldDeliver = dropAll
-        
+        // Both job loops stop before bob's rows are read and rewritten.
+        await jobLoopIdle(aliceSession)
+        await jobLoopIdle(bobSession)
+
         for _ in 0 ..< 8 {
             try await bobSession.createInactiveSessionSnapshot(for: "alice", policy: .archive)
         }
@@ -10850,9 +10858,7 @@ actor EndToEndTests {
         
         let prepared = try await prepareTenLanePeer(
             aliceTransport: aliceTransport,
-            bobTransport: bobTransport,
-            senderStore: senderStore,
-            recipientStore: recipientStore)
+            bobTransport: bobTransport)
         let frame = prepared.frame
         let laneIds = prepared.laneIds
         
